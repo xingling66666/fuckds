@@ -4,8 +4,6 @@ import assert from 'node:assert/strict';
 import { DeepSeekWeb } from '../src/browser/driver.mjs';
 import { AuthExpiredError, RateLimitError } from '../src/errors.mjs';
 import { createServer } from '../src/server.mjs';
-import { ToolMarkupStreamFilter } from '../src/openai/tool-text.mjs';
-import { parseToolCalls } from '../src/prompt/tools.mjs';
 import { createLogger } from '../src/logger.mjs';
 import { makeConfig, requireBrowser, closeBrowser } from './helpers/browser.mjs';
 import { startFakeDeepSeek } from './helpers/fake-deepseek.mjs';
@@ -101,23 +99,6 @@ test('驱动：思考块晚到时也必须排在正文前面', async (t) => {
   }
 });
 
-test('驱动：工具调用文本能解析成 tool_calls', async (t) => {
-  const browser = await requireBrowser(t);
-  if (!browser) return;
-
-  const fixture = await startFakeDeepSeek();
-  const web = new DeepSeekWeb({ config: driverConfig(fixture.url), logger });
-  try {
-    const result = await web.chat({ prompt: 'USE_TOOL please' });
-    const calls = parseToolCalls(result.text, ['exec_shell']);
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].name, 'exec_shell');
-    assert.deepEqual(JSON.parse(calls[0].arguments), { command: 'uname -a' });
-  } finally {
-    await web.close();
-    await fixture.close();
-  }
-});
 
 test('驱动：登录页被识别为 token 失效', async (t) => {
   const browser = await requireBrowser(t);
@@ -482,44 +463,6 @@ test('端到端：DOM 半途截断 + markdown 序列化分叉时，流式 conten
   }
 });
 
-test('端到端：DO 之后的自然语言尾巴在流式与非流式里都不丢，tool_calls 正常', async (t) => {
-  const browser = await requireBrowser(t);
-  if (!browser) return;
-
-  const fixture = await startFakeDeepSeek();
-  const config = driverConfig(fixture.url);
-  const web = new DeepSeekWeb({ config, logger });
-  try {
-    await withChatServer(web, config, async (base) => {
-      const messages = [{ role: 'user', content: 'TAIL_AFTER_TOOL 看看内核版本' }];
-      const tools = [{ type: 'function', function: { name: 'exec_shell', description: '执行命令' } }];
-
-      const finalRes = await postJson(base, { model: 'deepseek-flash', messages, tools });
-      const finalJson = await finalRes.json();
-      const finalMessage = finalJson.choices[0].message;
-      assert.equal(finalMessage.tool_calls.length, 1);
-      assert.match(finalMessage.content, /执行完成，内核版本如上/);
-
-      const streamRes = await postJson(base, {
-        model: 'deepseek-flash',
-        stream: true,
-        messages,
-        tools,
-      });
-      const streamed = readOpenAiStream(await streamRes.text());
-
-      assert.equal(streamed.toolCalls.length, 1);
-      assert.equal(streamed.toolCalls[0].function.name, 'exec_shell');
-      assert.ok(!streamed.content.includes('DO:'), `content 不该包含协议行: ${streamed.content}`);
-      assert.match(streamed.content, /执行完成，内核版本如上/, 'DO 后面的自然语言尾巴丢了');
-      assert.equal(normalizeText(streamed.content), normalizeText(finalMessage.content));
-      assert.equal(streamed.finishReason, 'tool_calls');
-    });
-  } finally {
-    await web.close();
-    await fixture.close();
-  }
-});
 
 
 test.after(async () => {

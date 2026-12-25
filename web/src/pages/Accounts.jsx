@@ -9,7 +9,6 @@ import {
   Empty,
   ErrorBanner,
   IconBtn,
-  Select,
   TextField,
   askConfirm,
   formatMs,
@@ -17,22 +16,11 @@ import {
   toast,
 } from '../ui.jsx';
 
-const MODE_OPTIONS = [
-  { value: 'append', label: '追加到现有号池' },
-  { value: 'replace', label: '替换全部（覆盖号池）' },
-];
-
 export default function Accounts() {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
-  const [input, setInput] = useState('');
-  const [mode, setMode] = useState('append');
-  const [verifying, setVerifying] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [verifyResults, setVerifyResults] = useState(null);
   const [pendingRestart, setPendingRestart] = useState(false);
   const [restarting, setRestarting] = useState(false);
-  // 手动过验证注册（VNC）
   // 自动登录（真浏览器 → 密码 → 数美点选 → 邮箱验证码）
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
@@ -92,47 +80,6 @@ export default function Accounts() {
   const cancelLogin = async () => {
     await adminApi('/login/cancel', { method: 'POST', body: {} }).catch(() => {});
     setLoginStatus((s) => ({ ...(s || {}), state: 'cancelled' }));
-  };
-
-  const verify = async () => {
-    if (!input.trim()) {
-      toast('先粘贴要校验的 token');
-      return;
-    }
-    setVerifying(true);
-    setVerifyResults(null);
-    try {
-      const result = await adminApi('/accounts/verify', { method: 'POST', body: { tokens: input } });
-      setVerifyResults(result.results ?? []);
-      if (result.ok) toast('全部校验通过');
-    } catch (err) {
-      await notify(err.message, '校验失败');
-    } finally {
-      setVerifying(false);
-    }
-  };
-
-  const save = async () => {
-    if (!input.trim()) {
-      toast('先粘贴要保存的 token');
-      return;
-    }
-    setSaving(true);
-    try {
-      const result = await adminApi('/accounts', { method: 'POST', body: { tokens: input, mode } });
-      setPendingRestart(Boolean(result.restartRequired));
-      setInput('');
-      setVerifyResults(null);
-      await load();
-      toast(`已保存 ${result.savedCount} 个 token`);
-      if (result.restartRequired) {
-        await notify(result.message, '需要重启生效');
-      }
-    } catch (err) {
-      await notify(err.message, '保存失败');
-    } finally {
-      setSaving(false);
-    }
   };
 
   const remove = async (index) => {
@@ -205,25 +152,13 @@ export default function Accounts() {
     }
   };
 
-  const movePool = async (item, pool) => {
-    try {
-      const res = await adminApi('/accounts/pool', { method: 'POST', body: { index: item.index, pool } });
-      toast(pool === 'solver' ? '已移到解题池' : '已移回主池');
-      await load();
-      if (res?.poolCounts) toast(`主池 ${res.poolCounts.main} · 解题池 ${res.poolCounts.solver}`);
-    } catch (err) {
-      toast(`移动失败：${err.message}`);
-    }
-  };
-
   return (
     <div className="page">
       <div className="page-head">
         <div>
           <h1>账号</h1>
           <p className="muted">
-            userToken 从浏览器 F12 → Application → Local Storage → chat.deepseek.com → userToken → value 复制。
-            一行一个，支持多个（号池会轮询换号绕限流）。
+            填 DeepSeek 账号密码登录即可，不需要手动填 Token。登录成功后会话会自动保存进号池，可添加多个号轮询。
           </p>
         </div>
         <div className="page-actions">
@@ -245,7 +180,7 @@ export default function Accounts() {
             </Btn>
           }
         >
-          token 已写入 data/auth.json，但运行中的进程还在用旧号池。重启服务后生效。
+          账号已变更，重启服务后生效。
         </Banner>
       ) : null}
 
@@ -310,56 +245,8 @@ export default function Accounts() {
         </div>
       </Card>
 
-      <Card title="添加 / 更新 token" subtitle="只支持直接填 userToken；粘贴后可以先校验登录态，再保存">
-        <div className="stack">
-          <TextField
-            label="userToken（可多行）"
-            placeholder={'粘贴 userToken，一行一个\n也支持 localStorage 里的原始值 {"value":"...","__version":"0"}'}
-            rows={4}
-            value={input}
-            onChange={setInput}
-            helper="从 chat.deepseek.com 的 F12 → Application → Local Storage 里复制 userToken 的 value 填这里"
-          />
-          <div className="row">
-            <Select value={mode} onChange={setMode} options={MODE_OPTIONS} style={{ width: 220 }} />
-            <div className="grow" />
-            <Btn variant="outlined" icon="verified_user" loading={verifying} onClick={verify}>
-              校验登录态
-            </Btn>
-            <Btn variant="filled" icon="save" loading={saving} onClick={save}>
-              保存
-            </Btn>
-          </div>
-
-          {verifyResults ? (
-            <div className="table-wrap">
-              <table className="data">
-                <thead>
-                  <tr>
-                    <th>Token</th>
-                    <th>结果</th>
-                    <th>说明</th>
-                    <th>耗时</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {verifyResults.map((item, index) => (
-                    <tr key={`${item.token}-${index}`}>
-                      <td className="mono">{item.token}</td>
-                      <td>{item.ok ? <Chip tone="ok">有效</Chip> : <Chip tone="error">失败</Chip>}</td>
-                      <td className="muted">{item.detail}</td>
-                      <td className="numeric">{item.ms != null ? formatMs(item.ms) : '—'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : null}
-        </div>
-      </Card>
-
       <Card
-        title={`已保存的 token（${data?.savedCount ?? saved.length} 个）`}
+        title={`已保存的账号（${data?.savedCount ?? saved.length} 个）`}
         subtitle={`可用 ${data?.poolCounts?.usable ?? '—'} 个（主池 ${data?.poolCounts?.main ?? '—'} · 解题池 ${data?.poolCounts?.solver ?? '—'}）· 已吊销 ${data?.poolCounts?.revoked ?? 0} 个`}
       >
         {saved.length ? (
@@ -392,11 +279,6 @@ export default function Accounts() {
                       )}
                     </td>
                     <td>
-                      <IconBtn
-                        icon={item.pool === 'solver' ? 'swap_horiz' : 'psychology'}
-                        title={item.pool === 'solver' ? '移回主池' : '移到解题池（只答验证码，不参与业务）'}
-                        onClick={() => movePool(item, item.pool === 'solver' ? 'main' : 'solver')}
-                      />
                       {item.status === 'revoked' ? (
                         <IconBtn
                           icon="restart_alt"
@@ -422,7 +304,7 @@ export default function Accounts() {
             </table>
           </div>
         ) : (
-          <Empty>号池是空的，先在上面粘贴 userToken 保存</Empty>
+          <Empty>号池是空的，先在上面填账号密码登录</Empty>
         )}
       </Card>
 
@@ -478,7 +360,7 @@ export default function Accounts() {
             </table>
           </div>
         ) : (
-          <Empty>运行中的进程没有账号：先在「已保存的 token」里添加并重启服务</Empty>
+          <Empty>运行中的进程没有账号：先在上面填账号密码登录</Empty>
         )}
       </Card>
     </div>

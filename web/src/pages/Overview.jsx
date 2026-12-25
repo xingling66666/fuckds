@@ -141,7 +141,7 @@ export default function Overview({ navigate }) {
           hint={
             data.savedCount
               ? `运行中使用 ${accounts.length} 个 · ${available} 个当前可用${authFailed ? ` · ${authFailed} 个失效` : ''}`
-              : '去「账号」页粘贴 userToken'
+              : '去「账号」页填账号密码登录'
           }
         />
         <Stat

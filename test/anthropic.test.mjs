@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import { createServer } from '../src/server.mjs';
 import { createLogger } from '../src/logger.mjs';
 import { makeConfig } from './helpers/config.mjs';
-import { SECTION, TOOL_RECORD } from '../src/prompt/special.mjs';
 const PUA_C = Object.fromEntries(
   ['TC_OPEN','TC_CLOSE','INVOKE','END_INVOKE','PARAM','VALUE','PARAM_END','ESC','STRING','JSON']
     .map((name, i) => [name, String.fromCharCode(0xe000 + i)]),
@@ -167,98 +166,6 @@ test('Anthropic：messages 里的 system 角色也接受（客户端常见写法
   });
 });
 
-test('Anthropic tools：tool_use 块 + input 是对象，stop_reason=tool_use', async () => {
-  const web = fakeWeb({
-    toolText:
-      '先看内核：\n' +
-      `${PUA_C.TC_OPEN}${PUA_C.INVOKE}exec_shell${PUA_C.PARAM}command${PUA_C.VALUE}uname -a${PUA_C.PARAM_END}${PUA_C.END_INVOKE}${PUA_C.TC_CLOSE}`,
-  });
-  await withServer({ web }, async (base) => {
-    const res = await post(
-      base,
-      '/v1/messages',
-      simpleBody({
-        tools: [
-          {
-            name: 'exec_shell',
-            description: 'Exec shell command',
-            input_schema: { type: 'object', properties: { command: { type: 'string' } } },
-          },
-        ],
-        messages: [{ role: 'user', content: '内核是什么版本' }],
-      }),
-    );
-    assert.equal(res.status, 200);
-    const json = await res.json();
-    assert.equal(json.stop_reason, 'tool_use');
-    const call = json.content.find((b) => b.type === 'tool_use');
-    assert.equal(call.name, 'exec_shell');
-    assert.deepEqual(call.input, { command: 'uname -a' });
-    assert.ok(call.id.startsWith('toolu_'));
-
-    // 工具声明要进 prompt，且是 input_schema 转换后的 JSON Schema
-    assert.match(web.attachmentText, /exec_shell/);
-    assert.match(web.attachmentText, /command\??: text/);
-
-    // 正文块里不能出现控制字符（调用块必须被剥掉）
-    const text = json.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
-    assert.ok(!/[\uE000-\uE009]/.test(text), `正文漏了控制字符: ${JSON.stringify(text)}`);
-  });
-});
-
-test('Anthropic：tool_use / tool_result 历史转换成 Tool_calls + Tool_call_result 段', async () => {
-  const web = fakeWeb({ answer: '内核是 6.1。' });
-  await withServer({ web }, async (base) => {
-    const res = await post(
-      base,
-      '/v1/messages',
-      simpleBody({
-        tools: [
-          {
-            name: 'exec_shell',
-            description: 'Exec shell command',
-            input_schema: { type: 'object', properties: { command: { type: 'string' } } },
-          },
-        ],
-        messages: [
-          { role: 'user', content: '内核是什么版本' },
-          {
-            role: 'assistant',
-            content: [
-              { type: 'text', text: '先查一下。' },
-              { type: 'tool_use', id: 'toolu_abc', name: 'exec_shell', input: { command: 'uname -r' } },
-            ],
-          },
-          {
-            role: 'user',
-            content: [{ type: 'tool_result', tool_use_id: 'toolu_abc', content: '6.1.0' }],
-          },
-        ],
-      }),
-    );
-    assert.equal(res.status, 200);
-    const json = await res.json();
-    assert.equal(json.stop_reason, 'end_turn');
-
-    // 历史里的 tool_use 用密文块重建（不是 JSON：JSON 是最明显的工具调用特征）
-    const expectedBlock =
-      `${PUA_C.TC_OPEN}${PUA_C.INVOKE}exec_shell` +
-      `${PUA_C.PARAM}command${PUA_C.VALUE}uname -r${PUA_C.PARAM_END}` +
-      `${PUA_C.END_INVOKE}${PUA_C.TC_CLOSE}`;
-    assert.ok(web.attachmentText.includes(expectedBlock), `调用没进上下文:\n${web.attachmentText}`);
-    assert.ok(!web.attachmentText.includes('"args"'), '历史里不能出现 JSON 调用记录');
-    const history = web.attachmentText.slice(web.attachmentText.indexOf(`${SECTION.user}\n`));
-    assert.ok(!history.includes('exec_shell({'), '历史里不该出现 PUA 块语法');
-    assert.ok(!history.includes('DSML'), '历史里不该出现 DSML');
-    assert.ok(!history.includes('DO:{'), '历史里不该出现 DO');
-    assert.ok(history.includes('6.1.0'), '工具结果要出现在历史里');
-    assert.ok(history.includes(`${TOOL_RECORD}:`), '结果要带零宽记录标记');
-    // 工具结果不能混进 assistant 段
-    const assistantSection = web.attachmentText.split(`${SECTION.assistant}\n`)[1]?.split(`${SECTION.user}\n`)[0] ?? '';
-    assert.ok(!/6\.1\.0/.test(assistantSection), '工具结果被写进了 assistant 段');
-  });
-});
-
 test('Anthropic 图片：base64 source 转成 image_url 并上传', async () => {
   const web = fakeWeb();
   await withServer({ web }, async (base) => {
@@ -320,75 +227,6 @@ test('Anthropic 流式：事件序列完整，文本增量正确', async () => {
     const delta = events.find((e) => e.event === 'message_delta');
     assert.equal(delta.data.delta.stop_reason, 'end_turn');
     assert.ok(delta.data.usage.output_tokens > 0);
-  });
-});
-
-test('Anthropic 流式 tools：tool_use 块 + input_json_delta', async () => {
-  const web = fakeWeb({
-    toolText: `${PUA_C.TC_OPEN}${PUA_C.INVOKE}exec_shell${PUA_C.PARAM}command${PUA_C.VALUE}ls${PUA_C.PARAM_END}${PUA_C.END_INVOKE}${PUA_C.TC_CLOSE}`,
-  });
-  await withServer({ web }, async (base) => {
-    const res = await post(
-      base,
-      '/v1/messages',
-      simpleBody({
-        stream: true,
-        tools: [{ name: 'exec_shell', description: 'shell', input_schema: { type: 'object' } }],
-      }),
-    );
-    const events = parseSse(await res.text());
-    const toolStart = events.find((e) => e.event === 'content_block_start' && e.data.content_block?.type === 'tool_use');
-    assert.ok(toolStart, '没有 tool_use 的 content_block_start');
-    assert.equal(toolStart.data.content_block.name, 'exec_shell');
-
-    const jsonDelta = events.find((e) => e.data?.delta?.type === 'input_json_delta');
-    assert.ok(jsonDelta, '没有 input_json_delta');
-    assert.deepEqual(JSON.parse(jsonDelta.data.delta.partial_json), { command: 'ls' });
-
-    const delta = events.find((e) => e.event === 'message_delta');
-    assert.equal(delta.data.delta.stop_reason, 'tool_use');
-  });
-});
-
-test('Anthropic 流式：协议行（RESULT / 段标题）不会漏进 text_delta', async () => {
-  const web = fakeWeb({
-    toolText: '先确认：\n**RESULT：**{"name":"exec_shell","result":"Linux Fake"}\n结论：Linux。',
-  });
-  await withServer({ web }, async (base) => {
-    const res = await post(base, '/v1/messages', simpleBody({ stream: true }));
-    const events = parseSse(await res.text());
-    const text = events
-      .filter((e) => e.event === 'content_block_delta' && e.data.delta?.type === 'text_delta')
-      .map((e) => e.data.delta.text)
-      .join('');
-    assert.ok(!/RESULT/i.test(text), `text_delta 漏了协议标记: ${text}`);
-    assert.match(text, /先确认/);
-    // 不再早停：RESULT 之后的正文照常发出去
-    assert.match(text, /结论：Linux/);
-  });
-});
-
-test('Anthropic 非流式：自造 RESULT 只从正文剔除，不中断、不重试', async () => {
-  const web = fakeWeb({
-    texts: [
-      '先执行一下：\n**RESULT:**{"name":"exec_shell","result":"Linux Fake 9.9"}\n所以内核是 9.9。',
-      '我还没有拿到内核信息，需要先执行 uname -a。',
-    ],
-  });
-  await withServer({ web }, async (base) => {
-    const res = await post(
-      base,
-      '/v1/messages',
-      simpleBody({
-        tools: [{ name: 'exec_shell', description: 'shell', input_schema: { type: 'object' } }],
-      }),
-    );
-    assert.equal(res.status, 200);
-    const json = await res.json();
-    assert.equal(web.calls, 1, '不再有「编造重试」');
-    const text = json.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
-    assert.ok(!/RESULT/i.test(text));
-    assert.equal(text, '先执行一下：\n所以内核是 9.9。');
   });
 });
 

@@ -13,9 +13,10 @@ import {
   estimateUsage,
   modelsResponse,
   newCompletionId,
+  newToolCallId,
 } from './openai/response.mjs';
 import { SseWriter } from './openai/sse.mjs';
-import { reconcileStreamedText } from './openai/tool-text.mjs';
+import { reconcileStreamedText } from './sse/reconcile.mjs';
 import { escapeHtml, readJsonBody as readJson, requireApiKey as requireAuth, sendHtml, sendJson } from './http.mjs';
 
 export function createServer({ config, logger, web }) {
@@ -202,7 +203,6 @@ export function createServer({ config, logger, web }) {
         originalChars: info.stats?.chars,
         attachmentChars: info.attachment?.chars ?? 0,
         sections: info.stats?.sections,
-        tools: info.stats?.tools,
       });
 
     if (!request.stream) {
@@ -212,8 +212,8 @@ export function createServer({ config, logger, web }) {
         model: request.model,
         content: result.content,
         reasoning: result.reasoning || undefined,
-        toolCalls: result.toolCalls,
-        finishReason: result.toolCalls.length ? 'tool_calls' : 'stop',
+        finishReason: result.toolCalls?.length ? 'tool_calls' : 'stop',
+        toolCalls: result.toolCalls ?? [],
         usage: estimateUsage(result.prompt, result.text, result.reasoning),
       });
       if (request.thinking && !(result.reasoning || '').trim()) {
@@ -231,8 +231,6 @@ export function createServer({ config, logger, web }) {
         chars: result.content.length,
         reasoningChars: (result.reasoning || '').length,
         ms: result.elapsedMs,
-        toolCalls: result.toolCalls.length,
-        fabricated: result.fabricated,
       });
       return sendJson(res, 200, payload);
     }
@@ -242,6 +240,7 @@ export function createServer({ config, logger, web }) {
     // 已经发给客户端的增量：收尾时和权威结果核对，缺尾巴就补发（SSE 不能撤回，只能追加）
     let sentContent = '';
     let sentReasoning = '';
+    let toolCallIndex = 0;
 
     const ensureRole = () => {
       if (!firstChunk) return;
@@ -265,6 +264,23 @@ export function createServer({ config, logger, web }) {
           sentReasoning += text;
           ensureRole();
           sse.send(buildChatChunk({ id, model: request.model, delta: { reasoning_content: text } }));
+        },
+        onToolCalls: (calls) => {
+          ensureRole();
+          sse.send(
+            buildChatChunk({
+              id,
+              model: request.model,
+              delta: {
+                tool_calls: calls.map((call) => ({
+                  index: toolCallIndex++,
+                  id: call.id ?? newToolCallId(),
+                  type: 'function',
+                  function: { name: call.name, arguments: call.argsRaw ?? JSON.stringify(call.args ?? {}) },
+                })),
+              },
+            }),
+          );
         },
       });
 
@@ -292,13 +308,6 @@ export function createServer({ config, logger, web }) {
       }
       const streamConsistent = contentGap.complete && reasoningGap.complete;
 
-      const { toolCalls } = result;
-      if (result.fabricated) {
-        log.warn('模型输出了自造的工具结果（RESULT），已从流式 content 中剔除', {
-          id,
-          toolCalls: toolCalls.length,
-        });
-      }
       if (!streamConsistent) {
         log.warn('流式增量与最终结果无法完全对齐', {
           id,
@@ -307,29 +316,12 @@ export function createServer({ config, logger, web }) {
         });
       }
 
-      if (toolCalls.length) {
-        sse.send(
-          buildChatChunk({
-            id,
-            model: request.model,
-            delta: {
-              tool_calls: toolCalls.map((call, index) => ({
-                index,
-                id: `call_${id.slice(-12)}_${index}`,
-                type: 'function',
-                function: { name: call.name, arguments: call.arguments },
-              })),
-            },
-          }),
-        );
-      }
-
       sse.send(
         buildChatChunk({
           id,
           model: request.model,
           delta: {},
-          finishReason: toolCalls.length ? 'tool_calls' : 'stop',
+          finishReason: result.toolCalls?.length ? 'tool_calls' : 'stop',
         }),
       );
 
@@ -363,8 +355,6 @@ export function createServer({ config, logger, web }) {
         finalChars: result.content.length,
         streamConsistent,
         ms: result.elapsedMs,
-        toolCalls: toolCalls.length,
-        fabricated: result.fabricated,
       });
       sse.done();
     } catch (err) {
@@ -446,16 +436,16 @@ th{background:#f6f8fa}
 &nbsp;·&nbsp;<a href="/admin/">打开网页控制台 →</a></p>
 <table>
 <tr><th>接口</th><th>说明</th></tr>
-<tr><td><code>POST /v1/chat/completions</code></td><td>OpenAI 聊天补全（支持 stream / tools）</td></tr>
+<tr><td><code>POST /v1/chat/completions</code></td><td>OpenAI 聊天补全（支持 stream / 联网搜索 / tools）</td></tr>
 <tr><td><code>POST /v1/completions</code></td><td>OpenAI 旧版补全</td></tr>
-<tr><td><code>POST /v1/messages</code></td><td>Anthropic Messages（支持 stream / tools / thinking）</td></tr>
+<tr><td><code>POST /v1/messages</code></td><td>Anthropic Messages（支持 stream / thinking / 联网搜索 / tools）</td></tr>
 <tr><td><code>POST /v1/messages/count_tokens</code></td><td>Anthropic token 估算</td></tr>
 <tr><td><code>GET /v1/models</code></td><td>模型列表</td></tr>
 <tr><td><code>GET /healthz</code></td><td>健康检查 / 浏览器状态</td></tr>
 </table>
-<p>每条消息都会新开一个 DeepSeek 网页对话，历史上下文拼在同一个 prompt 里（<code>System</code> / <code>User:</code> / <code>Assistant:</code> 段落）；工具调用由模型按 <code>DSML</code>（网页版原生的 XML 风格块：<code>calls / invoke / parameter</code>）输出，服务端解析成标准 <code>tool_calls</code>。</p>
+<p>历史上下文拼在同一个 prompt 里（<code>System</code> / <code>User:</code> / <code>Assistant:</code> 段落）。支持对话、联网搜索与工具调用（?tool_use{工具名;{JSON参数}} 格式，见 README）。</p>
 <pre>${escapeHtml(example)}</pre>
 <pre>${escapeHtml(anthropicExample)}</pre>
-<p style="color:#6b7280">登录态：${config.deepseek.token ? '已配置 ✅' : '未配置 ❌ 执行 npm run auth -- &lt;userToken&gt;'}</p>
+<p style="color:#6b7280">登录态：${config.deepseek.token ? '已配置 ✅' : '未配置 ❌ 到 /admin/ 账号页填账号密码登录'}</p>
 </html>`;
 }

@@ -43,7 +43,7 @@ server.listen(config.server.port, config.server.host, () => {
     `  登录态     ${
       config.deepseek.tokens.length
         ? `已配置 ✅ 号池 ${config.deepseek.tokens.length} 个`
-        : '未配置 ❌（npm run auth -- <userToken>）'
+        : '未配置 ❌（到 /admin/ 账号页填账号密码登录）'
     }`,
   );
   logger.info(`  引擎       ${web.status().engine || 'hybrid'}`);

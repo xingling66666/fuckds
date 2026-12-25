@@ -6,7 +6,7 @@
 
 将 **chat.deepseek.com 网页版** 包装成 **OpenAI / Anthropic 双协议兼容 API**。
 
-上下文不打在服务端：每条请求都把历史按 `# Messages:` 下的 `## System` / `## Tools` / `## User` / `## Assistant` / `## OTC` / `## OTCR` 段落格式拼成一条 prompt，作为一次**全新对话**发给模型。客户端 system 在最上面，自带的协议提示词夹在中间，工具声明和 user/对话历史在后面。
+上下文不打在服务端：每条请求都把历史按 `System` / `User:` / `Assistant:` 段落格式拼成一条 prompt 发给模型。**对话、联网搜索与工具调用**（工具调用走 `?tool_use{工具名;{JSON参数}}` 格式，见下文）；**不需要填 Token**，在管理后台填账号密码登录即可；**无自动化注册**。
 
 **架构：登录走真浏览器，转发走逆向接口（hybrid）。**
 
@@ -16,12 +16,10 @@
   （`chat_session/create` → `create_pow_challenge` → `chat/completion` SSE）。
   接口 / PoW / 增量协议见 [逆向日记](/root/dsh/DeepSeek网页接口逆向日记.md)，
   实现见 `src/direct/`。省掉导航、真实点击、DOM 轮询三个环节，
-  也不会再出现「DOM 序列化把工具调用控制字符吃掉」这类问题。
 
 | 模式（`DS_ENGINE`） | 转发通道 | 登录 | 单轮耗时 | 依赖 |
 | --- | --- | --- | --- | --- |
 | **hybrid**（默认） | 逆向 HTTP 接口 + PoW | Playwright 自动登录 | ~0.6–1.5s | `bin/ds-pow`（Go 构建） |
-| **direct**（无浏览器） | 逆向 HTTP 接口 + PoW | 外部喂 token | ~0.6–1.5s | `bin/ds-pow` |
 
 ```
 ┌──────────────┐  OpenAI HTTP  ┌──────────────┐   HTTP + PoW   ┌───────────────────┐
@@ -40,12 +38,9 @@
 ## 特性
 
 - **OpenAI 兼容**：`POST /v1/chat/completions` 非流式 + SSE 流式；增量与最终文本逐字符一致
-- **Anthropic 兼容**：`POST /v1/messages`（流式 / 非流式 / tools / thinking 块）+ `count_tokens`，Claude SDK 直接指过来就能用
+- **Anthropic 兼容**：`POST /v1/messages`（流式 / 非流式 / thinking 块）+ `count_tokens`，Claude SDK 直接指过来就能用
 - 上下文无状态，每个请求都是一次全新对话
-- `tools` → `tool_calls` / `tool_use`：模型按 **DSML**（网页版原生的 XML 风格块：`calls` / `invoke` / `parameter`）输出（见下文），服务端解析成标准 `tool_calls`；**块外的一律是普通正文**；**流式时整块先扣住不发给客户端**。历史里回写的是同形状的 DSML 块，绝不改写调用语法
-- **解析出的工具调用一律照实返回**：不按「工具名是否在声明里」过滤、也不按「同名同参数」去重——
-  两者都会把整轮输出吞成空回答，agent 那边只会看到「模型未返回正文或工具调用」（v2.0.3 修）
-- **模型自造工具结果只清洗、不打断**：`RESULT` 单独成段 + 多写法识别 + 出口剔除；**绝不因为检测到编造就中止生成/截断回答**（见下文）
+- **联网搜索**：请求加 `"search": true` 或后台打开「智能搜索」，走网页版原生搜索
 - **超长上下文自动转附件**：超过 165 万字时把较早的对话塞进 `.txt` 附件，用 `ref_file_ids` 注入（见下文）
 - **图片输入**：`image_url`（data URL 或 http 链接）→ 自动传成网页附件 → `ref_file_ids`
 - 原生「深度思考」默认开启：服务端把模型原生的思考片段映射成 `reasoning_content` / `thinking` 块，**一定排在正文之前**（`DEEPSEEK_THINKING=never` 可关闭）
@@ -94,27 +89,7 @@ npm run login                          # 或后台「账号 → 自动登录」
 掉进 MFA 时它会自己等邮件（默认 120s，`MAIL_CODE_TIMEOUT_MS` 可调），
 数美点选是 `select` 那类「点击图中最小的绿色三棱柱」，识别器在 `tools/captcha/shumei_select.py`。
 
-**方式 B：手动粘贴（保底）**
-
-
-
-1. 浏览器打开 <https://chat.deepseek.com> 并登录
-2. `F12` → **Application** → **Local Storage** → `https://chat.deepseek.com`
-3. 键 `userToken`，值是 `{"value":"xxxxx","__version":"0"}`，复制 `value`
-
-**或者**
-
-直接在控制台敲：
-```javascript
-copy(JSON.parse(localStorage.getItem("userToken")).value)
-```
-
-```bash
-npm run auth -- '<粘贴的 userToken>'
-# 也可以直接把 userToken 字符串贴进后台「账号」页
-```
-
-token 存在 `data/auth.json`（0600，已 gitignore）。
+登录成功后会话自动保存进号池（`data/auth.json` / SQLite，0600，已 gitignore），不需要手动填 Token。
 
 ### 2. 启动
 
@@ -138,7 +113,7 @@ npm run down      # 停止
 > npm run admin:build     # 构建到 web/dist，服务会自动托管
 > ```
 >
-> 状态、号池 token、登录态校验、测试请求、日志、配置、重启都能在页面里点。
+> 状态、账号登录、号池、测试请求、日志、配置、重启都能在页面里点。
 > 如果配置了 `API_KEY`，打开 `/admin` 会弹框要求输入同一个 key（存在浏览器 localStorage，右上角钥匙图标可修改 / 清除）。
 > 开发前端时用 `npm run admin:dev`（Vite 会热更新并把 /admin/api、/v1 代理到 8787）。
 
@@ -242,16 +217,12 @@ curl -s http://127.0.0.1:8787/v1/messages/count_tokens \
 | `system`（顶层，字符串 / text 块数组） | `## System` | 多条 text 块按换行合并 |
 | `content` 里的 `text` 块 | 正文 | |
 | `content` 里的 `image` 块（base64 / url） | `image_url` → 网页附件 | 单张 ≤10MB，最多 8 张 |
-| `assistant` 的 `tool_use` 块 | `## OTC` 的 JSON 行 | `input` 对象原样写进 `args` |
-| `user` 里的 `tool_result` 块 | `## OTCR` | 独立成段，不会并进 assistant |
-| `tools[].input_schema` | `function.parameters` | |
 | `thinking: {type:"enabled"}` | 可选的显式开关（默认已开启原生深度思考） | |
-| 响应 `stop_reason` | `tool_use` / `end_turn` | |
+| 响应 `stop_reason` | `end_turn` / `tool_use` | 有工具调用时为 `tool_use`，content 里带 `tool_use` 块 |
 | 响应 `thinking` 块 | 网页思考内容 | 流式是 `thinking_delta` |
 
 鉴权同时认 `x-api-key: <key>` 和 `Authorization: Bearer <key>`；错误体是 Anthropic 格式
-`{"type":"error","error":{"type","message"}}`。`temperature` / `max_tokens` / `tool_choice`
-等字段接受但忽略（网页版调不了采样参数）。
+`{"type":"error","error":{"type","message"}}`。`temperature` / `max_tokens` 等采样字段接受但忽略（网页版调不了）；`tools` / `tool_choice` 正常支持。
 
 端到端自检（会真的访问 DeepSeek）：
 
@@ -265,135 +236,85 @@ npm run smoke
 
 限流是按「窗口内消息条数」算的，跟发送间隔无关，所以靠放慢没用。正确做法是准备多个账号：
 
-```bash
-npm run auth -- '<token1>' '<token2>' '<token3>'
-npm run auth -- --list      # 查看号池（token 打码）
-```
+在后台「账号」页逐个填账号密码登录即可，会话自动进号池。
 
 行为：
 
 - 请求按轮询分配账号，每个账号有自己的 PoW 缓存、会话池、设备 ID
 - 某个账号命中 `rate_limit_reached` → 标记冷却（`ACCOUNT_COOLDOWN_MS`，默认 60s）→ **立刻换下一个账号重试**，不等待
-- 某个账号登录态失效 / 上游报错 → **同一个请求里立刻换号重试**，并把坏号停用（登录态失效停用 24h，换 token 或重启后恢复）；
+- 某个账号登录态失效 / 上游报错 → **同一个请求里立刻换号重试**，并把坏号停用（登录态失效停用 24h，重新登录或重启后恢复）；
   不会再出现「先撞一次坏号、要客户端重发才能换号，下一次又轮回到坏号」的情况
 - 池里全都冷却中：等待不超过 `MAX_COOLDOWN_WAIT_MS`（默认 5s），超过就返回 `429` + `Retry-After`；
-  如果全是登录态失效停用的号，直接返回 `503`（提示重新 auth）
+  如果全是登录态失效停用的号，直接返回 `503`（提示重新登录）
 - `GET /healthz` 里能看到每个账号的可用状态、剩余冷却、请求数、最近一次失败原因（`lastError` / `authFailed`）
 
 
 ## prompt 拼接顺序
 
-一次请求 = 一次全新的网页对话，模型只能靠拼出来的这一条 prompt 判断上下文。拼接顺序固定为
-**客户端 system 在最上面、自带协议提示词夹在中间、工具声明和对话历史（user）在后面**：
+历史拼成一条 prompt，顺序固定：客户端 system 在最上面，对话历史（user）在最后。
 
 ```
 # Messages:
-## System
-  …客户端传入的 system / 额外约束（最上面）…
-## Tools
-  {"name":"exec_shell","description":"Exec shell command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}
-## System
-  …自带的特殊 token 声明 / PUA-TCL 调用规范（中间）…
-## User
-  …对话历史，直到最后一问（user 在最后）…
-## Assistant
+System
+  …客户端传入的 system…
+User:
+  …对话历史…
+Assistant:
   …模型历史回答…
-## OTC
-  {"name":"exec_shell","args":{"command":"uname -a"}}
-## OTCR
-  {"name":"exec_shell","result":"Linux …"}
+User:
+  …要回答的问题（离生成位置最近）…
 ```
 
-- 客户端传入的 **system 放在最上面**，模型先看到调用方的设定；
-- 自带的协议提示词（`SPECIAL_TOKENS_HEADER`）夹在客户端 system 和工具声明/对话历史之间；
-- **user 消息和对话历史排在最后**，要回答的问题离生成位置最近；
-- `## OTC` / `## OTCR` 分别是历史工具调用（Tool_calls）和工具结果（Tool_call_result）段：前者每行一条 JSON，后者单独成段；
-- `## Tools` 段按 `TOOL_DECL_MODE` 渲染：`full` 模式一行一个 JSON 声明（`{"name":…,"description":…,"parameters":{…}}`，保留完整 schema）；`compact` 模式把参数压成 `{名字:类型*}` 的短形式（`*` 标必填），体积约剩 1/10；默认 `auto` 放得下用 full，需要拆附件时才切成 compact。
+历史里的 `assistant.tool_calls` / Anthropic `tool_use` 块回写成 `?tool_use{工具名;{JSON参数}}` 行，
+`tool`/`function` 消息和 `tool_result` 块回写成 `Tool:` 开头的结果段。
 
-历史里的工具调用**只渲染成 `## OTC` 段里的 JSON 行，绝不回写调用语法**：
-模型输出走 PUA-TCL，但拼接上下文时不能把块写回去，否则模型会照抄结构、把调用当正文吐出来。
-（`rememberRawText` 缓存的也是剥掉协议块之后的正文，就是这个原因。）
-
-**工具结果单独成段**（`## OTCR`），不会并进 `## Assistant`。
-这是关键：模型是照着自己段落里的写法往后接的，只要 `RESULT` 从不以「assistant 说过的话」的形式出现，
-它就没有可模仿的样板。
+超长上下文会自动把较早段落拆成 `.txt` 附件用 `ref_file_ids` 注入，正文保留最近段落；
+`OVERFLOW_TO_ATTACHMENT=false` 可恢复旧行为（超限直接 413）。
 
 ## 工具调用
 
-模型只被教**一种**输出语法：`<____tool____>` XML 块（见 `src/prompt/special.mjs` 的 `SPECIAL_TOKENS_HEADER_STEALTH`），服务端解析成标准 `tool_calls` / `tool_use`。
+工具调用走 DeepSeek 网页版实测的 `?tool_use{...}` 格式，OpenAI 与 Anthropic 两条链路都支持。
 
-### 块结构
+请求带 `tools` 时，工具声明以规范 JSON 数组注入 system 段（每个工具含完整的
+`name` / `description` / `parameters` JSON Schema，含 `type` / `properties` / `required`，
+`properties` 每个字段带 `type` 和 `description`）：
 
-```text
-<____tool____>
-<call name="bash">
-<args>
-<command>ls -la</command>
-<timeout>10</timeout>
-</args>
-<description>查看当前目录</description>
-</call>
-</____tool____>
+```
+工具调用规范：使用?tool_use{<name>;<schema>} 调用工具。可用工具如下：
+Tools: [
+  {
+    "name": "Bash",
+    "description": "Run a shell command",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "command": { "type": "string", "description": "The command to run" }
+      },
+      "required": ["command"]
+    }
+  }
+]
+需要调用工具时，单独一行输出：?tool_use{<name>;{<JSON参数>}}，……
+工具执行结果会以 `Tool:` 开头回喂给你，……
 ```
 
-- `<____tool____>` 是信封，可以装多个 `<call>`；
-- `<call name>` 的工具名就是声明里的名字；
-- `<args>` 里一个标签一个参数，标签名 = schema 的键；
-- `<description>` 是本次调用的说明，**不进参数**；
-- 纯数字/`true`/`false`/JSON 字面量会被还原类型（`<timeout>10</timeout>` → `10`），其余按原文当字符串。
+模型输出工具调用就是一行（可以多个、可以与正文混排）：
 
-### 关键行为
-
-- 块外一律是普通正文；解析出来的调用会从 `content` / SSE 增量里剔除，客户端看不到块；
-- 流式时整块先扣住，半截标签也不会提前漏出（`ToolMarkupStreamFilter` 的 holdBack + XML 前缀探测）；
-- **上下文回写也是同一个 XML 形状**（`buildToolXmlBlock`）：拿得到模型原文就原样用，
-  拿不到（客户端只回传 `tool_calls`）就按同样形状重建；
-- 工具结果仍是「零宽标记 + 纯文本」并进 user 段，不写成 assistant 口吻
-  （要试 XML 结果块可设 `TOOL_RESULT_FORMAT=xml`，默认不开）。
-
-### DSML 只做兜底
-
-DSML（`<｜DSML｜calls>` / `<｜DSML｜invoke>` / `<｜DSML｜parameter>`）**不再出现在任何提示词里** ——
-教两种语法只会让模型在两种写法之间漂。它只保留在解析器里，用来兼容历史上下文里残留的旧块：
-
-```text
-解析 = XML 优先 + DSML 兜底（按位置合并、按 name+args 去重）
-剔除 = 两种块都剔
-重建 = 一律 XML
+```
+?tool_use{Bash;{"command": "ls -la"}}
 ```
 
-实现见 `src/prompt/toolxml.mjs`（解析/剔除/重建）与 `src/prompt/toolformat.mjs`（分发）。
+服务端解析后转成标准响应：OpenAI 的 `message.tool_calls` + `finish_reason: "tool_calls"`，
+Anthropic 的 `tool_use` content 块 + `stop_reason: "tool_use"`。流式时原始 `?tool_use`
+文本不会泄漏给客户端，确认完整后以 `tool_calls` 增量 / `input_json_delta` 发出。
 
-> 旧协议（` ```otml` 围栏、Unicode 私有区控制字符块）已整条移除：同时认几种格式只会让模型继续漂。
+历史回写：`assistant.tool_calls` / `tool_use` 块 → `?tool_use{...}` 行；
+`tool` 消息 / `tool_result` 块 → `Tool: <结果>` 段。`tool_choice` 支持
+`auto` / `none` / `required`（Anthropic 的 `any`）/ 指定工具名。
 
-## System                           ## System
-  …客户端 system（太大时拆走）…        （早期 system 提示）
-## Tools
-  …工具声明（永远留在正文）…
-## System
-  …特殊 token 声明（永远留在正文）…
-## CONTEXT_ATTACHMENT:
-  较早的 12 个段落已作为附件
-  context-53772c8f.txt 上传…
-## User
-  （最近的段落，直到最后一问）
-```
-
-规则：
-
-- 只切在 `## System` / `## Tools` / `## User` / `## Assistant` / `## OTC` / `## OTCR` 段落边界，不切碎单条消息；
-- **保留最新的段落**（要回答的问题在最后），较早的进附件；
-- **自带协议提示词永远留在正文**（模型要先看到 DSML 调用格式）；
-- 客户端 system 提示过于庞大、正文挤不下足够新的对话时会被移进附件（先移最靠前的）；
-- **工具声明永远留在正文**，不会挪进附件：放不下就直接报错，提示改用 `TOOL_DECL_MODE=compact` 压缩声明；
-- 最后一段自己就超长（比如读了一个大文件）时，保留它的尾部，前面部分进附件；
-- 附件按内容 hash 缓存 30 分钟，同样内容不会重复上传；上传一次约多 0.3~1s；
-- 正文里会带一段 `## CONTEXT_ATTACHMENT:` 说明，要求模型先读附件再回答。
-
-实测 12 万字上下文：正文 98,756 字 + 附件 25,572 字，整轮 3.8s，模型能正确引用附件里的内容。
-
-`OVERFLOW_TO_ATTACHMENT=false` 可恢复旧行为（超限直接 413）。
-
+没带 `tools` 的请求不注入规范、不解析：模型自发输出的 `?tool_use{...}`
+当普通正文原样返回。声明了工具但模型调用了未声明的工具名、或参数不是合法 JSON 时，
+该段同样按普通正文处理，不会吞掉内容。
 
 ---
 
@@ -401,9 +322,9 @@ DSML（`<｜DSML｜calls>` / `<｜DSML｜invoke>` / `<｜DSML｜parameter>`）**
 
 | 接口 | 协议 | 说明 |
 | --- | --- | --- |
-| `POST /v1/chat/completions` | OpenAI | 聊天补全，支持 `stream` / `tools` / `stream_options.include_usage` |
+| `POST /v1/chat/completions` | OpenAI | 聊天补全，支持 `stream` / `search`（联网搜索）/ `tools` / `stream_options.include_usage` |
 | `POST /v1/completions` | OpenAI | 旧版补全 |
-| `POST /v1/messages` | Anthropic | Messages API，支持 `stream` / `tools` / `thinking` |
+| `POST /v1/messages` | Anthropic | Messages API，支持 `stream` / `thinking` / `tools` |
 | `POST /v1/messages/count_tokens` | Anthropic | token 估算（返回 `input_tokens`） |
 | `GET /v1/models` | 通用 | 模型列表 |
 | `GET /healthz` | 通用 | 健康检查（公开）：引擎、模式、并发、号池数量与可用数、登录态；**不含** token 明细 |
@@ -419,9 +340,8 @@ DSML（`<｜DSML｜calls>` / `<｜DSML｜invoke>` / `<｜DSML｜parameter>`）**
 | --- | --- |
 | `GET /admin/api/overview` | 服务状态 / 账号池 / 运行环境 |
 | `GET /admin/api/accounts` | 号池（运行中 + 已保存） |
-| `POST /admin/api/accounts` | 保存 token（`{tokens, mode: append\|replace}`） |
-| `POST /admin/api/accounts/verify` | 逐条校验登录态（会真的发一条最短消息） |
-| `POST /admin/api/accounts/remove` | 删除已保存 token（`{index}`，1 起） |
+| `POST /admin/api/login` | 账号密码登录（`{email, password}`），会话自动进号池 |
+| `POST /admin/api/accounts/remove` | 删除已保存账号（`{index}`，1 起） |
 | `GET /admin/api/config` · `PUT /admin/api/config` | 读写 SQLite `data/config.db`，保存即生效；仅 `HOST` / `PORT` / `ENGINE` / `CONCURRENCY` / `QUEUE_LIMIT` / `WARMUP` 需重启 |
 | `GET /admin/api/logs?lines=300` | 读 `data/server.log` 尾部 |
 | `POST /admin/api/restart` | 调 `server-ctl restart` 重启服务 |
@@ -436,7 +356,8 @@ DSML（`<｜DSML｜calls>` / `<｜DSML｜invoke>` / `<｜DSML｜parameter>`）**
 | 图片 `image_url` | ✅ 支持（data URL / http） |
 | `stream` | ✅ 真流式 |
 | `stream_options.include_usage` | ✅ 末尾 usage（按字符估算；`completion_tokens` 含思考 token，和 OpenAI 口径一致，客户端 tok/s 不会虚低） |
-| `tools` / `tool_calls` | ✅ |
+| `tools` / `tool_calls` | ✅ `?tool_use{...}` 格式，见「工具调用」章节 |
+| 联网搜索 `search` | ✅ 网页版原生搜索 |
 | `reasoning_content` | ✅ 先于 `content` 输出 |
 | `temperature` / `top_p` / `max_tokens` / `stop` | ⚠️ 接受但忽略 |
 | 图片 / 音频输入 | ❌ 返回 400 |
@@ -447,7 +368,7 @@ DSML（`<｜DSML｜calls>` / `<｜DSML｜invoke>` / `<｜DSML｜parameter>`）**
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `DEEPSEEK_USER_TOKEN` | – | 登录态，推荐 `npm run auth` 写文件 |
+| `DS_EMAIL` / `DS_PASSWORD` | – | 登录账号密码（也可在后台「账号」页填） |
 | `DEEPSEEK_SEARCH` | `false` | 是否开「智能搜索」 |
 | `HOST` / `PORT` | `127.0.0.1` / `8787` | 监听地址 |
 | `API_KEY` | 空 | 设置后要求 `Authorization: Bearer <key>`（后台接口也要求同一个 key） |
@@ -456,7 +377,7 @@ DSML（`<｜DSML｜calls>` / `<｜DSML｜invoke>` / `<｜DSML｜parameter>`）**
 | `RATE_LIMIT_BACKOFF_MS` | `4000` | 命中限流后的冷却（按次数递增） |
 | `REQUEST_TIMEOUT_MS` | `240000` | 单次请求超时 |
 | `PROMPT_AS_ATTACHMENT` | `false` | 正文整包作为 .txt 附件上传、输入框只放引导（默认关=直接填输入框；输入框塞不下时仍由 overflow 拆附件） |
-| `DS_ENGINE` | `hybrid` | 引擎模式：`hybrid`（登录用浏览器 + 转发直连）/ `direct`（纯直连，不启浏览器）。旧值 `browser` 已废弃，会自动降级成 `hybrid` |
+| `DS_ENGINE` | `hybrid` | 引擎模式：`hybrid`（登录用浏览器 + 转发直连，默认且推荐）。旧值 `browser` 已废弃，会自动降级成 `hybrid` |
 | `DS_POW_BIN` | `bin/ds-pow` | PoW 求解器路径（`npm run pow:build` 生成） |
 | `BROWSER_LOCALE` | `zh-CN` | 浏览器界面语言（自动登录的按钮/文案匹配按它来，中英双语兜底） |
 | `SETTLE_MS` | `800` | 浏览器引擎判定生成结束 |
@@ -479,7 +400,7 @@ src/
 ├── engine.mjs            # 引擎装配：登录走浏览器、转发走直连（hybrid / direct）
 ├── index.mjs             # 启动入口
 ├── server.mjs            # HTTP 路由 + 两个协议的响应编排
-├── chat-runner.mjs       # 协议无关的执行逻辑（防自造结果 / 超长转附件）
+├── chat-runner.mjs       # 协议无关的执行逻辑（超长转附件 / 流式对齐）
 ├── direct/               # 直连引擎（转发通道）：逆向接口 + PoW + SSE patch
 │   ├── client.mjs        # 会话 / PoW / 补全 / 错误映射
 │   ├── account-pool.mjs  # 号池：轮询 / 冷却 / 登录失效停用
@@ -489,17 +410,13 @@ src/
 ├── browser/              # Playwright：自动登录 / 登录态体检（不再承担转发）
 ├── config.mjs            # 配置加载 / 热更新映射
 ├── config-store.mjs      # SQLite 配置存储（data/config.db）
-├── prompt/               # prompt 拼接 / 超长转附件 / 工具调用协议解析
-│   ├── special.mjs       # 特殊 token 声明（system 提示词，含 PUA-TCL 教学）
-│   ├── build.mjs         # 历史 → ## 段落 prompt
-│   ├── tools.mjs         # 工具声明渲染 / 参数纠正
-│   ├── pua-tcl.mjs       # 当前协议：PUA-TCL 解析 / 流式过滤 / 发送侧校验
-│   ├── otml.mjs          # 上一版协议：```otml 围栏解析（存量兜底）+ 协议标记清理
-│   ├── dsml.mjs          # 旧格式（DSML）兜底解析
+├── prompt/               # prompt 拼接 / 超长转附件
+│   ├── special.mjs       # 段落标记
+│   ├── build.mjs         # 历史 → 段落 prompt
 │   └── overflow.mjs      # 超长转附件
 ├── admin/                # 网页控制台接口（/admin/api/* + web/dist 静态托管）
 ├── anthropic/            # Anthropic Messages API（请求归一化 / 块与事件 / SSE）
-└── openai/               # OpenAI 协议 / SSE / 工具文本过滤
+└── openai/               # OpenAI 协议 / SSE
 cmd/powd/main.go          # Go PoW 求解器
 web/                      # 后台前端（React + Vite + mdui 2，构建产物 web/dist）
 deepseek_hash.go          # DeepSeekHashV1
@@ -510,7 +427,7 @@ deepseek_pow.go           # SolvePow / header 组装
 
 ```bash
 npm test        # 全部用例（浏览器相关的在没装 Chromium 时自动跳过）
-npm run smoke   # 真实接口：非流式 / 流式 / 多轮 / 工具
+npm run smoke   # 真实接口：非流式 / 流式 / 多轮
 ```
 
 ## 常见问题
@@ -519,18 +436,9 @@ npm run smoke   # 真实接口：非流式 / 流式 / 多轮 / 工具
 hybrid / direct 单轮约 0.6–1.5s（会话预建 + PoW 预解都在上一轮生成期间做完了，首字只等模型）；
 回退到 `DS_ENGINE=browser` 是 2.2–3.5s（导航 + 真实点击 + DOM 轮询）。
 原生深度思考默认开启，开启时单轮会多出思考耗时。客户端显示的 tok/s 会把首字延迟算进分母，
-工具调用还是两轮往返，所以看起来偏低。
 
-**多轮工具调用为什么慢 / 返回 429**
-每次工具调用 = 一条消息 = 一次完整请求（建会话 + PoW + 补全）。账号有短时的消息预算，连着发几轮就会命中 `消息发送过于频繁`（接口用 `event: hint` 里的 `rate_limit_reached` 返回）。
-
-现在的处理：
-
-- 每轮间隔由 `SEND_INTERVAL_MS` 控制（默认 1200ms，建议 ≥ 5000ms 更像人）
-- 命中限流（接口用 `event: hint` 的 `rate_limit_reached`，或者干脆只回一个空事件）→ 冷却 `RATE_LIMIT_BACKOFF_MS` 重试一次
-- 仍失败返回 `429`，带 `Retry-After: 60`，错误码 `deepseek_rate_limited`
-
-实测这个窗口大概一分钟：连续 3~4 条消息后会被挡，静置一分钟左右恢复。这是账号级预算，服务端没法绕开；工具轮次多的场景建议放慢节奏，或改用官方 API。
+**为什么返回 429**
+账号有短时消息预算，连发几轮会命中限流。命中后冷却重试，仍失败返回 `429` + `Retry-After`。多准备几个账号轮询最有效。
 
 **图片输入有什么限制**
 图片需要在网页里手动上传，服务端不代传。单张 ≤10MB、一条请求最多 8 张。
@@ -545,14 +453,6 @@ hybrid / direct 单轮约 0.6–1.5s（会话预建 + PoW 预解都在上一轮�
 **配了 API_KEY，怎么访问控制台**
 打开 `/admin` 后页面会弹框要求输入 key（和 API 用的是同一个 `API_KEY`），输一次存在浏览器 localStorage；
 以后换 key 或清除，点右上角的钥匙图标。也可以在「设置」页修改 `API_KEY`（写入 SQLite，保存后下一次请求即生效），或通过环境变量覆盖。
-## tips
-
-
-如果你的IP不是**中国大陆**，就可以使用邮箱注册DeepSeek账号，且支持变体，比如your+1@gmail.com这种写法都能成功注册账号
-
-我们在取多账号token的时候不要直接点击“退出账号” 因为这样会直接吊销之前的userToken，正确做法是直接清除localStorage和cookies（其实只清localStorage也可以但可能在登录新账号时会出现设备异常等无法登录情况，所以建议cookies也一起清掉）
-
-
 ## 免责声明
 
 本项目只做协议封装，不是 DeepSeek 官方产品。请遵守其服务条款；账号风险（限流、风控、封禁）由使用者自行承担。
@@ -604,7 +504,7 @@ hybrid / direct 单轮约 0.6–1.5s（会话预建 + PoW 预解都在上一轮�
 
 现在改成真实会话续聊：
 
-- 会话身份 `conversationKey = sha1(system + 工具名 + 第一条 user 消息)`，同一段对话稳定不变；
+- 会话身份 `conversationKey = sha1(调用方提示 + 第一条 user 消息)`，同一段对话稳定不变；
 - 引擎记住该会话「已经发到第几条消息」（`consumedCount`）与上一条回复的 `message_id`；
 - 续聊时**只把新增消息**拼成 prompt 发出去，`parent_message_id` 指向上一条回复（和网页端完全一致）；
 - 一个会话最多 `DEEPSEEK_SESSION_REUSE` 轮（默认 8），到上限才开新会话；
@@ -615,7 +515,6 @@ hybrid / direct 单轮约 0.6–1.5s（会话预建 + PoW 预解都在上一轮�
 | 配置 | 默认 | 作用 |
 | --- | --- | --- |
 | `MAX_PROMPT_CHARS` | 120000 | 单次 prompt 上限，超了把早期上下文转附件 |
-| `TOOL_DECL_COMPACT_THRESHOLD` | 40 | 工具数超阈值强制压缩声明（体积≈1/10） |
 | `BIG_PROMPT_CHARS` / `WINDOW_CHARS_LIMIT` | 80000 / 1500000 | 单次过大告警、1 小时累计过大强制长休 |
 
 `/healthz` 的 `usageShape` 字段能直接看到：`requests / bigRequests / throttles / maxPromptChars / windowChars`。
@@ -623,15 +522,4 @@ hybrid / direct 单轮约 0.6–1.5s（会话预建 + PoW 预解都在上一轮�
 
 
 ---
-
-## 引擎
-
-只有一种：**http（纯 Node fetch，无浏览器）**
-
-- 每个请求都新开会话（`POST /api/v0/chat_session/create`）
-- 上下文完全由 prompt 拼接（不做服务端会话续聊）
-- 身份只来自 `userToken`（「真人档案 / localStorage 整包导入」已移除，后台只支持直接填 token）
-- 每轮：新会话 → 解 PoW → 领 HIF → 发补全（SSE 增量解析）
-
-
 

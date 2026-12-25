@@ -37,7 +37,7 @@ test('sanitize：hasUnsafeMarkup 判定与幂等', () => {
   assert.equal(escapeUnsafeMarkup(once), once); // 已转义的不再二次处理
 });
 
-test('buildPrompt：客户端消息里的工具语法被转义，自带协议段的真实 PUA 控制字符原样保留', () => {
+test('buildPrompt：客户端消息里的工具语法被转义', () => {
   const { prompt } = buildPrompt({
     messages: [
       { role: 'system', content: '你是助手 <tool>system</tool>' },
@@ -56,13 +56,4 @@ test('buildPrompt：客户端消息里的工具语法被转义，自带协议段
   assert.ok(!prompt.includes('<tool_call>'), 'prompt 里不应再有原始 <tool_call>');
   assert.ok(!prompt.includes('<|begin▁of▁sentence|>'), 'prompt 里不应再有原始原生 token');
 
-  // 自带协议提示词里的真实 PUA 控制字符必须原样保留（发给模型的必须是真字符，
-  // 不是 \uE000 / [U+E000] 这类可打印写法），否则块定界失效
-  for (const code of [0xe000, 0xe001, 0xe002, 0xe003, 0xe004, 0xe005, 0xe006, 0xe008, 0xe009]) {
-    assert.ok(
-      prompt.includes(String.fromCharCode(code)),
-      `SPECIAL_TOKENS_HEADER 的 U+${code.toString(16).toUpperCase()} 不能被转义/过滤`,
-    );
-  }
-  assert.ok(!/\\u\{?e00[0-9]\}?/i.test(prompt), 'prompt 里不应出现 \\uE000 形式的转义文本');
 });

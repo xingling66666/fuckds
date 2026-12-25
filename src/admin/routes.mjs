@@ -8,20 +8,14 @@ import {
   loadTokenRecords,
   loadTokens,
   maskToken,
-  normalizeUserToken,
   saveTokens,
-  splitTokenCandidates,
 } from '../auth.mjs';
 import { applyConfigValues } from '../config.mjs';
 import { getTokenMeta } from '../token-meta.mjs';
 import { openConfigStore } from '../config-store.mjs';
-import { openTokenStore, POOLS } from '../token-store.mjs';
-import { AutoRegister } from '../register/auto.mjs';
+import { openTokenStore } from '../token-store.mjs';
 import { loadPlaywright } from '../browser/playwright.mjs';
-import { describeProxy } from '../register/proxy.mjs';
-import { startDeviceCode, pollDeviceCode, clearTokenCache, resolveOAuthClient, OAUTH_PRESETS } from '../mail/oauth.mjs';
-import { testMailbox } from '../mail/diagnose.mjs';
-import { PROFILES } from '../register/fingerprint.mjs';
+import { describeProxy } from '../proxy.mjs';
 
 /** 编译进二进制的后台静态资源（scripts/embed-web.mjs 生成；源码模式下可以为空） */
 let embeddedWeb = { getWebAsset: () => null, count: 0 };
@@ -35,7 +29,6 @@ import { loginWithBrowser, persistLogin } from '../browser/login.mjs';
 
 /** 自动登录会话（单例） */
 let autoLogin = null;
-import { createEngine } from '../engine.mjs';
 import { modelsResponse } from '../openai/response.mjs';
 
 /**
@@ -67,7 +60,6 @@ const ENV_SCHEMA = [
   { key: 'MAX_PROMPT_CHARS', label: '输入框上限（字符）', type: 'number', min: 1000, help: '即时生效' },
   { key: 'MAX_ATTACHMENT_CHARS', label: '附件上限（字符）', type: 'number', min: 1000, help: '即时生效' },
   { key: 'OVERFLOW_TO_ATTACHMENT', label: '超长转附件', type: 'boolean', help: '关掉后超长上下文直接返回 413（即时生效）' },
-  { key: 'TOOL_DECL_MODE', label: '工具声明形态', type: 'select', options: ['auto', 'full', 'compact'], help: 'auto 放得下就用完整声明；full 始终完整；compact 始终压缩（即时生效）' },
   { key: 'WARMUP', label: '启动时预热', type: 'boolean', help: '只在进程启动时执行，修改后需重启' },
   { key: 'SAVE_ARTIFACTS', label: '保存调试产物', type: 'boolean', help: '即时生效' },
   { key: 'ACCOUNT_COOLDOWN_MS', label: '限流冷却（毫秒）', type: 'number', min: 1000, help: '即时生效' },
@@ -103,8 +95,6 @@ const STATIC_MIME = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
-const MAX_TOKENS_PER_REQUEST = 32;
-
 export function createAdminHandler({ config, logger, web }) {
   const log = logger.child('admin');
   const rootDir = config.rootDir;
@@ -112,24 +102,6 @@ export function createAdminHandler({ config, logger, web }) {
   const authFile = config.authFile;
   const serverLog = path.join(config.dataDir, 'server.log');
   const ctlScript = path.join(rootDir, 'scripts', 'server-ctl.mjs');
-
-  /** 自动注册（无需 VNC、IMAP 收码、可定时）：懒加载并启动调度器 */
-  let autoRegister = null;
-  const getAutoRegister = () => {
-    if (!autoRegister) {
-      configStore();
-      // 注册链路只认「解题号池」：那一池的号只用来答无障碍题，不做任何业务请求
-      autoRegister = new AutoRegister({
-        config,
-        logger,
-        engine: createEngine({ config, logger, pool: 'solver' }),
-        // 注册成功后把「主池」重新灌进运行中的引擎，避免「池里有号却要重启」
-        onTokenAdded: () => reloadMainPool(),
-      });
-      autoRegister.startScheduler();
-    }
-    return autoRegister;
-  };
 
   /** 配置存储是 SQLite；loadConfig 默认挂到 config.store 上，这里兼容手工构造的 config */
   function configStore() {
@@ -182,157 +154,6 @@ export function createAdminHandler({ config, logger, web }) {
 
     if (route === 'GET /admin/api/overview') {
       return sendJson(res, 200, buildOverview());
-    }
-
-    /* ---- 自动注册（无需 VNC） ---- */
-
-    if (route === 'GET /admin/api/register/auto') {
-      const auto = getAutoRegister();
-      return sendJson(res, 200, {
-        ok: true,
-        settings: auto.maskedSettings(),
-        status: auto.status(),
-        schedulerRunning: auto.schedulerRunning(),
-        fingerprints: PROFILES.map((p) => ({ id: p.id, label: p.label, kind: p.kind })),
-        oauthPresets: Object.entries(OAUTH_PRESETS).map(([id, v]) => ({ id, label: v.label, clientId: v.clientId })),
-      });
-    }
-
-    if (route === 'POST /admin/api/register/auto/config') {
-      const body = await readJsonBody(req, 64 * 1024);
-      const auto = getAutoRegister();
-      const saved = auto.saveSettings(body || {});
-      return sendJson(res, 200, { ok: true, ...saved, status: auto.status() });
-    }
-
-    if (route === 'POST /admin/api/register/auto/run') {
-      const body = await readJsonBody(req, 64 * 1024).catch(() => ({}));
-      const auto = getAutoRegister();
-      if (auto.running) return sendJson(res, 409, { ok: false, error: '已有注册任务在进行', status: auto.status() });
-      // 后台跑，接口立刻返回，前端轮询 status
-      auto
-        .runOnce({
-          email: body?.email || '',
-          password: body?.password || '',
-          mode: body?.mode === 'manual' ? 'manual' : 'auto',
-        })
-        .catch((err) => log.error('自动注册失败:', err));
-      return sendJson(res, 200, { ok: true, started: true, status: auto.status() });
-    }
-
-    if (route === 'POST /admin/api/register/auto/code') {
-      const body = await readJsonBody(req, 16 * 1024).catch(() => ({}));
-      const auto = getAutoRegister();
-      const r = auto.submitCode(body?.code);
-      if (!r.ok) return sendJson(res, 400, { ok: false, error: r.error, status: auto.status() });
-      return sendJson(res, 200, { ok: true, code: r.code, status: auto.status() });
-    }
-
-    if (route === 'POST /admin/api/register/auto/scheduler') {
-      const body = await readJsonBody(req, 16 * 1024).catch(() => ({}));
-      const auto = getAutoRegister();
-      if (body?.enabled !== undefined) auto.saveSettings({ enabled: Boolean(body.enabled) });
-      if (body?.enabled) auto.startScheduler();
-      return sendJson(res, 200, { ok: true, schedulerRunning: auto.schedulerRunning(), status: auto.status() });
-    }
-
-    /* ---- 邮箱 OAuth（微软个人账户没有应用密码了） ---- */
-
-    if (route === 'POST /admin/api/mail/oauth/start') {
-      const body = await readJsonBody(req, 16 * 1024).catch(() => ({}));
-      const auto = getAutoRegister();
-      const s = auto.settings();
-      const resolved = resolveOAuthClient({
-        preset: body?.preset || s.oauthPreset,
-        clientId: body?.clientId || s.oauthClientId,
-        tenant: body?.tenant || s.oauthTenant,
-      });
-      const { clientId, tenant } = resolved;
-      try {
-        const code = await startDeviceCode({ clientId, tenant, scope: s.oauthScope });
-        return sendJson(res, 200, { ok: true, ...code, clientId, tenant });
-      } catch (err) {
-        return sendJson(res, 400, { ok: false, error: err.message });
-      }
-    }
-
-    if (route === 'POST /admin/api/mail/oauth/poll') {
-      const body = await readJsonBody(req, 16 * 1024).catch(() => ({}));
-      const auto = getAutoRegister();
-      const s = auto.settings();
-      const resolved = resolveOAuthClient({
-        preset: body?.preset || s.oauthPreset,
-        clientId: body?.clientId || s.oauthClientId,
-        tenant: body?.tenant || s.oauthTenant,
-      });
-      const { clientId, tenant } = resolved;
-      const deviceCode = String(body?.deviceCode || '');
-      if (!clientId || !deviceCode) return sendJson(res, 400, { ok: false, error: '缺少 client_id 或 device_code' });
-      try {
-        const r = await pollDeviceCode({ clientId, tenant, deviceCode, scope: s.oauthScope });
-        if (r.pending) return sendJson(res, 200, { ok: true, pending: true, slowDown: Boolean(r.slowDown) });
-        // 成功：把 refresh_token 落库，并切到 oauth 模式
-        auto.saveSettings({
-          imapAuthMode: 'oauth',
-          oauthPreset: resolved.preset,
-          oauthClientId: resolved.preset === 'custom' ? clientId : '',
-          oauthTenant: tenant,
-          oauthRefreshToken: r.tokens.refreshToken,
-        });
-        clearTokenCache({ clientId, user: s.imapUser });
-        return sendJson(res, 200, {
-          ok: true,
-          pending: false,
-          expiresAt: r.tokens.expiresAt,
-          hasRefreshToken: Boolean(r.tokens.refreshToken),
-          settings: auto.maskedSettings(),
-        });
-      } catch (err) {
-        return sendJson(res, 400, { ok: false, error: err.message });
-      }
-    }
-
-    if (route === 'GET /admin/api/register/next-email') {
-      const auto = getAutoRegister();
-      return sendJson(res, 200, auto.previewEmail());
-    }
-
-    if (route === 'POST /admin/api/mail/test') {
-      const auto = getAutoRegister();
-      const s = auto.settings();
-      const cfg = {
-        user: s.imapUser,
-        pass: s.imapPass,
-        imap: { host: s.imapHost || 'outlook.office365.com', port: s.imapPort || 993, secure: true, mailbox: s.mailbox || 'INBOX' },
-        oauth: {
-          enabled: s.imapAuthMode === 'oauth',
-          clientId: resolveOAuthClient({ preset: s.oauthPreset, clientId: s.oauthClientId, tenant: s.oauthTenant }).clientId,
-          tenant: s.oauthTenant || 'consumers',
-          refreshToken: s.oauthRefreshToken,
-          scope: s.oauthScope,
-        },
-      };
-      const r = await testMailbox(cfg, (m) => log.info('[mail-test]', m));
-      return sendJson(res, 200, r);
-    }
-
-    if (route === 'GET /admin/api/mail/oauth/status') {
-      const auto = getAutoRegister();
-      const s = auto.settings();
-      return sendJson(res, 200, {
-        ok: true,
-        authMode: s.imapAuthMode,
-        clientId: s.oauthClientId,
-        tenant: s.oauthTenant,
-        hasRefreshToken: Boolean(s.oauthRefreshToken),
-        ready: s.imapAuthMode === 'oauth' ? Boolean(s.imapUser && s.oauthClientId && s.oauthRefreshToken) : Boolean(s.imapUser && s.imapPass),
-      });
-    }
-
-    if (route === 'POST /admin/api/register/auto/stop') {
-      const auto = getAutoRegister();
-      await auto.stop();
-      return sendJson(res, 200, { ok: true, status: auto.status() });
     }
 
     if (route === 'POST /admin/api/login') {
@@ -410,16 +231,6 @@ export function createAdminHandler({ config, logger, web }) {
       return sendJson(res, 200, buildAccounts());
     }
 
-    if (route === 'POST /admin/api/accounts/verify') {
-      const body = await readJsonBody(req, 2 * 1024 * 1024);
-      return sendJson(res, 200, await verifyTokens(body.tokens));
-    }
-
-    if (route === 'POST /admin/api/accounts') {
-      const body = await readJsonBody(req, 2 * 1024 * 1024);
-      return sendJson(res, 200, saveAccounts(body));
-    }
-
     if (route === 'POST /admin/api/accounts/revoke') {
       const body = await readJsonBody(req, 16 * 1024).catch(() => ({}));
       const store = tokenStoreSafe();
@@ -439,11 +250,6 @@ export function createAdminHandler({ config, logger, web }) {
       store.markOk(token);
       reloadMainPool();
       return sendJson(res, 200, { ok: true, token: maskToken(token), poolCounts: store.counts() });
-    }
-
-    if (route === 'POST /admin/api/accounts/pool') {
-      const body = await readJsonBody(req, 64 * 1024);
-      return sendJson(res, 200, moveAccount(body));
     }
 
     if (route === 'POST /admin/api/accounts/remove') {
@@ -508,7 +314,6 @@ export function createAdminHandler({ config, logger, web }) {
         sessionReuse: config.deepseek.sessionReuse,
         sessionTtlMs: config.deepseek.conversationTtlMs,
         maxPromptChars: config.runtime.maxPromptChars,
-        toolDeclCompactThreshold: config.runtime.toolDeclCompactThreshold,
         bigPromptChars: config.runtime.bigPromptChars,
         windowCharsLimit: config.runtime.windowCharsLimit,
         coldStartDeclareDevice: config.deepseek.coldStartDeclareDevice,
@@ -581,7 +386,6 @@ export function createAdminHandler({ config, logger, web }) {
         coldStart: config.deepseek.coldStart,
         coldStartDeclareDevice: config.deepseek.coldStartDeclareDevice,
         maxPromptCharsEffective: config.runtime.maxPromptChars,
-        toolDeclCompactThreshold: config.runtime.toolDeclCompactThreshold,
         bigPromptChars: config.runtime.bigPromptChars,
         windowCharsLimit: config.runtime.windowCharsLimit,
         maxAccountSwitches: config.runtime.maxAccountSwitches,
@@ -728,79 +532,6 @@ export function createAdminHandler({ config, logger, web }) {
     };
   }
 
-  function parseTokenInput(input) {
-    // 字符串要按「不切开 JSON 内部」的规则切分；数组视为已经分好组，逐项 normalize
-    const list = Array.isArray(input) ? input : splitTokenCandidates(input);
-    if (!list.length) throw new ApiError(400, '没有提供 token');
-    if (list.length > MAX_TOKENS_PER_REQUEST) {
-      throw new ApiError(400, `一次最多提交 ${MAX_TOKENS_PER_REQUEST} 个 token`);
-    }
-    return list.map((raw, index) => {
-      try {
-        return normalizeUserToken(String(raw));
-      } catch (err) {
-        throw new ApiError(400, `第 ${index + 1} 个 token 不合法：${err.message}`);
-      }
-    });
-  }
-
-  function saveAccounts(body) {
-    const pool = POOLS.includes(String(body?.pool)) ? String(body.pool) : 'main';
-    const tokens = parseTokenInput(body?.tokens);
-    const mode = body?.mode === 'append' ? 'append' : 'replace';
-    const store = tokenStoreSafe();
-    if (!store) throw new ApiError(500, '号池数据库不可用');
-
-    const inPool = store.list(pool).map((r) => r.token);
-    const merged = mode === 'append' ? [...new Set([...inPool, ...tokens])] : tokens;
-    if (mode === 'replace') {
-      for (const t of inPool) if (!merged.includes(t)) store.remove(t);
-    }
-    for (const t of merged) store.add(t, { source: 'admin', pool });
-
-    const applied = pool === 'main' ? reloadMainPool() : null;
-    log.info(`号池[${pool}]已热更新：${merged.length} 个 token（${mode}）`, applied || {});
-    return {
-      ok: true,
-      pool,
-      mode,
-      savedCount: merged.length,
-      tokens: merged.map(maskToken),
-      poolCounts: store.counts(),
-      authFile,
-      restartRequired: false,
-      applied,
-      message: `已写入 ${pool === 'solver' ? '解题' : '主'}号池（config.db），${pool === 'solver' ? '不需要重启' : '已热更新引擎'}。`,
-    };
-  }
-
-  /** 在 main / solver 两个池之间移动一个 token */
-  function moveAccount(body) {
-    const store = tokenStoreSafe();
-    if (!store) throw new ApiError(500, '号池数据库不可用');
-    const pool = POOLS.includes(String(body?.pool)) ? String(body.pool) : null;
-    if (!pool) throw new ApiError(400, `目标池不合法：${body?.pool}`);
-    // 前端列表显示的是打码 token，所以**优先用序号**解析；
-    // 顺序与 buildAccounts 的展示列表保持一致（loadTokenRecords）。
-    let token = String(body?.token || '').trim();
-    if (token && !store.get(token)) token = ''; // 传的是打码值，忽略
-    if (!token) {
-      const index = Number.parseInt(body?.index, 10);
-      const shown = loadTokenRecords(config);
-      const fallback = store.list();
-      const list = shown.length ? shown : fallback;
-      if (!Number.isFinite(index) || index < 1 || index > list.length) {
-        throw new ApiError(400, `要移动的序号不合法：${body?.index}（当前列表 ${list.length} 个）`);
-      }
-      token = list[index - 1].token;
-    }
-    if (!store.get(token)) throw new ApiError(404, '这个 token 不在号池里');
-    store.setPool(token, pool);
-    // 任何移动都要重算主池：从主池移走时引擎也得把它丢掉，否则还会继续用
-    const applied = reloadMainPool();
-    return { ok: true, pool, token: maskToken(token), poolCounts: store.counts(), applied };
-  }
-
   function removeAccount(body) {
     const index = Number.parseInt(body?.index, 10);
     const tokens = loadTokens(config);
@@ -809,7 +540,7 @@ export function createAdminHandler({ config, logger, web }) {
     }
     const removed = tokens.splice(index - 1, 1);
     if (!tokens.length) {
-      throw new ApiError(400, '这是最后一个 token，删掉后号池就空了。可用「替换全部」写入新 token。');
+      throw new ApiError(400, '这是最后一个 token，删掉后号池就空了。请先在账号页用账号密码登录添加新号。');
     }
     saveTokens(config, tokens);
     const applied = typeof web.reloadTokens === 'function' ? web.reloadTokens(tokens) : null;
@@ -822,60 +553,6 @@ export function createAdminHandler({ config, logger, web }) {
       applied,
       message: '已从数据库删除并热更新引擎，无需重启。',
     };
-  }
-
-  async function verifyTokens(rawTokens) {
-    const tokens = parseTokenInput(rawTokens);
-    if (verifying) throw new ApiError(409, '已有校验任务在进行，请稍后再试');
-    verifying = true;
-    const results = [];
-    try {
-      for (const token of tokens) {
-        results.push({ token: maskToken(token), ...(await verifyOne(token)) });
-      }
-    } finally {
-      verifying = false;
-    }
-    return { ok: results.every((r) => r.ok), results };
-  }
-
-  async function verifyOne(token) {
-    let engine;
-    const startedAt = Date.now();
-    try {
-      // 用同一个引擎实现校验：能走 checkLogin 就走，否则发一条最短的消息
-      engine = createEngine({
-        config: {
-          ...config,
-          deepseek: { ...config.deepseek, tokens: [token], token },
-        },
-        logger: logger.child('verify'),
-      });
-      if (typeof engine.checkLogin === 'function') {
-        const login = await engine.checkLogin();
-        return {
-          ok: Boolean(login.ok),
-          detail: login.ok ? '登录态有效' : login.captcha ? '遇到人机验证' : 'token 无效或已过期',
-          ms: Date.now() - startedAt,
-        };
-      }
-      const result = await engine.chat({
-        prompt: '# Messages:\n## System:\n你是校验程序。\n## User:\n只回复两个字：正常',
-        thinking: false,
-      });
-      return {
-        ok: true,
-        detail: `调用成功，返回：${String(result.text ?? '').slice(0, 20)}`,
-        ms: Date.now() - startedAt,
-      };
-    } catch (err) {
-      if (err?.code === 'deepseek_rate_limited') {
-        return { ok: true, detail: '账号被限流，token 本身可能有效', ms: Date.now() - startedAt };
-      }
-      return { ok: false, detail: err.message, ms: Date.now() - startedAt };
-    } finally {
-      await engine?.close?.().catch(() => {});
-    }
   }
 
   function buildConfig() {
@@ -978,7 +655,6 @@ export function createAdminHandler({ config, logger, web }) {
       MAX_PROMPT_CHARS: String(config.runtime.maxPromptChars),
       MAX_ATTACHMENT_CHARS: String(config.runtime.maxAttachmentChars),
       OVERFLOW_TO_ATTACHMENT: String(config.runtime.overflowToAttachment),
-      TOOL_DECL_MODE: config.runtime.toolDeclMode,
       WARMUP: String(config.runtime.warmup),
       SAVE_ARTIFACTS: String(config.runtime.saveArtifacts),
       ACCOUNT_COOLDOWN_MS: String(config.runtime.accountCooldownMs),

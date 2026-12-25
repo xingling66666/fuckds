@@ -3,9 +3,8 @@ import crypto from 'node:crypto';
 import { estimateTokens } from '../util.mjs';
 
 export const newMessageId = () => `msg_${crypto.randomBytes(12).toString('hex')}`;
+export const newToolUseId = () => `toolu_${crypto.randomBytes(12).toString('hex')}`;
 
-/** 生成 tool_use 块 id；流式和非流式都用同一套规则，客户端回传后能对上 */
-export const toolUseId = (messageId, index) => `toolu_${String(messageId).slice(-12)}_${index}`;
 
 /**
  * 估算 Anthropic usage。output_tokens 必须包含 thinking token：
@@ -22,20 +21,15 @@ export function estimateMessageUsage(promptText, outputText, reasoningText = '')
  * 非流式的 Anthropic message 响应。
  * content 是块数组：thinking（有思考内容时）→ text → tool_use。
  */
-export function buildMessageResponse({ id, model, content, reasoning, toolCalls, stopReason, usage }) {
+export function buildMessageResponse({ id, model, content, reasoning, stopReason, usage, toolCalls = [] }) {
   const blocks = [];
 
   if (reasoning) blocks.push({ type: 'thinking', thinking: reasoning, signature: '' });
   if (content) blocks.push({ type: 'text', text: content });
-
-  for (const [index, call] of (toolCalls ?? []).entries()) {
-    blocks.push({
-      type: 'tool_use',
-      id: call.id ?? toolUseId(id, index),
-      name: call.name,
-      input: parseInput(call.arguments),
-    });
+  for (const call of toolCalls) {
+    blocks.push({ type: 'tool_use', id: call.id ?? newToolUseId(), name: call.name, input: call.args ?? {} });
   }
+
 
   // Anthropic 要求 content 至少有一个块
   if (!blocks.length) blocks.push({ type: 'text', text: '' });
@@ -50,18 +44,6 @@ export function buildMessageResponse({ id, model, content, reasoning, toolCalls,
     stop_sequence: null,
     usage,
   };
-}
-
-/** 工具参数在 Anthropic 里是对象，不是 JSON 字符串 */
-export function parseInput(args) {
-  if (args && typeof args === 'object') return args;
-  if (typeof args !== 'string' || !args.trim()) return {};
-  try {
-    const parsed = JSON.parse(args);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { input: parsed };
-  } catch {
-    return { input: args };
-  }
 }
 
 /** Anthropic 风格的错误体：{ type: 'error', error: { type, message } } */

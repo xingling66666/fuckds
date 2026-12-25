@@ -82,7 +82,7 @@ export async function request(url, { method = 'GET', body, signal } = {}) {
 
 /**
  * 流式聊天：直接消费 /v1/chat/completions 的 SSE。
- * @returns {Promise<{ toolCalls: object[], finishReason: string|null }>}
+ * @returns {Promise<{ finishReason: string|null }>} 
  */
 export async function streamChat(body, { signal, onDelta, onReasoning, onFinish } = {}) {
   const headers = { 'Content-Type': 'application/json', Accept: 'text/event-stream' };
@@ -111,7 +111,6 @@ export async function streamChat(body, { signal, onDelta, onReasoning, onFinish 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
-  const toolCalls = [];
   let finishReason = null;
 
   for (;;) {
@@ -137,17 +136,11 @@ export async function streamChat(body, { signal, onDelta, onReasoning, onFinish 
         const delta = choice.delta || {};
         if (delta.reasoning_content) onReasoning?.(delta.reasoning_content);
         if (delta.content) onDelta?.(delta.content);
-        for (const call of delta.tool_calls || []) {
-          const slot = toolCalls[call.index] ?? (toolCalls[call.index] = { name: '', arguments: '' });
-          if (call.function?.name) slot.name += call.function.name;
-          if (call.function?.arguments) slot.arguments += call.function.arguments;
-        }
         if (choice.finish_reason) finishReason = choice.finish_reason;
       }
     }
   }
 
-  const calls = toolCalls.filter(Boolean);
-  onFinish?.(calls, finishReason);
-  return { toolCalls: calls, finishReason };
+  onFinish?.(finishReason);
+  return { finishReason };
 }

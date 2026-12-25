@@ -71,23 +71,21 @@ export default function Playground() {
     try {
       if (streaming) {
         const startedAt = Date.now();
-        const { toolCalls } = await streamChat(body, {
+        await streamChat(body, {
           onDelta: (delta) =>
             patchMessage(assistantIndex, (item) => ({ ...item, content: item.content + delta })),
           onReasoning: (delta) =>
             patchMessage(assistantIndex, (item) => ({ ...item, reasoning: item.reasoning + delta })),
-          onFinish: (calls) =>
+          onFinish: () =>
             patchMessage(assistantIndex, (item) => ({
               ...item,
               pending: false,
-              toolCalls: calls,
               ms: Date.now() - startedAt,
             })),
         });
         patchMessage(assistantIndex, (item) => ({
           ...item,
           pending: false,
-          toolCalls: item.toolCalls?.length ? item.toolCalls : toolCalls,
           ms: item.ms ?? Date.now() - startedAt,
         }));
       } else {
@@ -102,7 +100,6 @@ export default function Playground() {
           pending: false,
           content: choice?.message?.content ?? '',
           reasoning: choice?.message?.reasoning_content ?? '',
-          toolCalls: choice?.message?.tool_calls ?? [],
           usage: result.usage,
           ms: Date.now() - startedAt,
         }));
@@ -201,12 +198,6 @@ export default function Playground() {
                   {item.content ||
                     (item.pending ? '…' : item.error ? '' : '（空回答）')}
                 </div>
-                {item.toolCalls?.length ? (
-                  <div className="tool-calls">
-                    <Chip tone="warn">工具调用 × {item.toolCalls.length}</Chip>
-                    <pre>{JSON.stringify(item.toolCalls, null, 2)}</pre>
-                  </div>
-                ) : null}
                 {item.error ? <div className="msg-error">{item.error}</div> : null}
                 {item.role === 'assistant' && (item.ms || item.usage) ? (
                   <div className="msg-meta">

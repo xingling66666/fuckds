@@ -181,7 +181,7 @@ export class DirectEngine {
   async ensureStarted() {
     if (!this.tokens.length) {
       throw new AuthExpiredError(
-        '还没有配置 DeepSeek 的 userToken：执行 `npm run auth -- <userToken>`，或设置 DEEPSEEK_USER_TOKEN',
+        '还没有登录 DeepSeek 账号：到后台「账号」页填账号密码登录',
       );
     }
   }

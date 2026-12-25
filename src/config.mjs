@@ -128,8 +128,6 @@ const intValue = (raw, min = 0) => {
   return Number.isFinite(n) && n >= min ? n : null;
 };
 
-const TOOL_DECL_MODES = ['auto', 'full', 'compact'];
-
 const ENV_APPLIERS = {
   DEEPSEEK_SEARCH: (config, raw) => {
     const value = boolValue(raw);
@@ -150,14 +148,6 @@ const ENV_APPLIERS = {
   PROMPT_STYLE: (config, raw) => {
     const value = str(raw).toLowerCase();
     if (value) config.runtime.promptStyle = value === 'legacy' ? 'legacy' : 'stealth';
-  },
-  TOOL_DECL_COMPACT_THRESHOLD: (config, raw) => {
-    const value = intValue(raw, 0);
-    if (value !== null) config.runtime.toolDeclCompactThreshold = value;
-  },
-  TOOL_DECL_MODE: (config, raw) => {
-    const value = str(raw).toLowerCase();
-    if (TOOL_DECL_MODES.includes(value)) config.runtime.toolDeclMode = value;
   },
   CONCURRENCY: (config, raw) => {
     const value = intValue(raw, 1);
@@ -512,22 +502,12 @@ function createBaseConfig(values, { dataDir, authFile }) {
       // 关掉就恢复旧行为：超长直接 413
       overflowToAttachment: true,
       /**
-       * 工具声明形态：
-       *   auto（默认） 完整声明放得下就用完整，需要拆分时改用压缩索引
-       *   full         始终完整 JSON 声明
-       *   compact      始终压缩索引（一行一个工具）
-       * 工具声明永远不会被挪进附件，放不下会直接报错。
-       */
-      toolDeclMode: 'auto',
-      /**
        * 提示词风格：stealth（默认）用中性词（capability / action），不出现 tool/工具 字样；
        * legacy 是 ## System / ## Tools 的直白写法。
        * 两种风格教的是同一个输出协议：DSML（网页版原生的 XML 风格调用块）。
        * 线上复盘：prompt 里出现「工具调用/tool_calls/function」更容易被风控盯上。
        */
       promptStyle: str(values.PROMPT_STYLE, 'stealth').toLowerCase() === 'legacy' ? 'legacy' : 'stealth',
-      /** 工具数超过它就强制压缩声明（见 chat-runner 注释：这是风控红线，不是性能优化） */
-      toolDeclCompactThreshold: int(values.TOOL_DECL_COMPACT_THRESHOLD, 40),
       // 浏览器模式：抓页面自己发出的 /api/v0/chat/completion 原始流，用模型原始输出
       // （含 DO 工具调用 token）作为权威文本，DOM 只负责流式展示。关掉退回纯 DOM 提取。
       // DOM 提前判定结束时，最多再等原始流收尾多久（毫秒），用来补齐被截断的尾部 token

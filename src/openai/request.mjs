@@ -1,6 +1,7 @@
 import { ApiError } from '../errors.mjs';
+import { normalizeOpenAiTools } from '../prompt/tooluse.mjs';
 
-const SUPPORTED_ROLES = new Set(['system', 'developer', 'user', 'assistant', 'tool']);
+const SUPPORTED_ROLES = new Set(['system', 'developer', 'user', 'assistant', 'tool', 'function']);
 
 /**
  * 校验并规范化 /v1/chat/completions 的请求体。
@@ -26,17 +27,6 @@ export function normalizeChatRequest(body, config) {
 
   const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : config.deepseek.defaultModel;
 
-  const tools = Array.isArray(body.tools) ? body.tools : [];
-  for (const [i, tool] of tools.entries()) {
-    const fn = tool?.function ?? tool;
-    if (!fn || typeof fn.name !== 'string') {
-      throw new ApiError(400, `tools[${i}] 缺少 function.name`, {
-        code: 'invalid_tools',
-        param: `tools[${i}]`,
-      });
-    }
-  }
-
   const stream = Boolean(body.stream);
   const streamIncludeUsage = Boolean(body.stream_options?.include_usage);
 
@@ -44,9 +34,10 @@ export function normalizeChatRequest(body, config) {
     model,
     messages,
     images: collectImages(messages),
-    tools,
     stream,
     streamIncludeUsage,
+    tools: normalizeOpenAiTools(body.tools),
+    toolChoice: normalizeToolChoice(body.tool_choice),
     // 网页版不能调采样参数，这些字段接受但忽略，保持客户端兼容
     ignored: ['temperature', 'top_p', 'max_tokens', 'stop', 'presence_penalty', 'frequency_penalty'].filter(
       (k) => body[k] !== undefined,
@@ -131,11 +122,23 @@ export function normalizeCompletionRequest(body, config) {
   return {
     model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : config.deepseek.defaultModel,
     messages: [{ role: 'user', content: prompt }],
-    tools: [],
     stream: Boolean(body.stream),
     streamIncludeUsage: false,
+    tools: [],
+    toolChoice: 'auto',
     ignored: [],
     thinking: config.deepseek.thinking === 'always',
     search: config.deepseek.search,
   };
+}
+
+/** tool_choice 归一化：'auto' | 'none' | 'required' | 指定工具名 */
+export function normalizeToolChoice(choice) {
+  if (choice === undefined || choice === null || choice === 'auto') return 'auto';
+  if (choice === 'none' || choice === 'required') return choice;
+  if (typeof choice === 'object') {
+    const name = choice.function?.name ?? choice.name;
+    if (typeof name === 'string' && name.trim()) return name.trim();
+  }
+  return 'auto';
 }

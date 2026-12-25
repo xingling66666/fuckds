@@ -159,7 +159,7 @@ export class DeepSeekWeb {
   async #launch() {
     if (!this.config.deepseek.token) {
       throw new AuthExpiredError(
-        '还没有配置 DeepSeek 的 userToken：执行 `npm run auth -- <userToken>`，或设置环境变量 DEEPSEEK_USER_TOKEN',
+        '还没有登录 DeepSeek 账号：到后台「账号」页填账号密码登录',
       );
     }
 
@@ -478,7 +478,7 @@ export class DeepSeekWeb {
            */
           throw new AuthExpiredError(
             `被服务端踢回登录页（${url.replace('https://chat.deepseek.com', '')}）：token 已失效或被吊销，` +
-              '请重新执行 `npm run auth -- <userToken>`，或在后台「账号」页粘贴新的 userToken',
+              '请到后台「账号」页重新用账号密码登录',
           );
         }
         await sleep(300);
@@ -487,7 +487,7 @@ export class DeepSeekWeb {
       await sleep(250);
     }
     throw new AuthExpiredError(
-      '打开 chat.deepseek.com 后没有进入对话页（可能 token 失效或被风控）。请重新获取 userToken 后执行 `npm run auth`',
+      '打开 chat.deepseek.com 后没有进入对话页（可能登录态失效或被风控）。请到后台「账号」页重新登录',
     );
   }
 
@@ -586,7 +586,7 @@ export class DeepSeekWeb {
     let st = await this.#state(page);
 
     if (!st.signedIn) {
-      throw new AuthExpiredError('DeepSeek 登录态已失效，请重新执行 `npm run auth -- <userToken>`');
+      throw new AuthExpiredError('DeepSeek 登录态已失效，请到后台「账号」页重新用账号密码登录');
     }
 
     if (!st.inputVisible) {

@@ -1,23 +1,16 @@
 import { PromptTooLongError } from './errors.mjs';
 import { loadImage } from './openai/images.mjs';
-import {
-  findToolMarkup,
-  hasFabricatedProtocol,
-  reconcileStreamedText,
-  stripToolMarkup,
-  ToolMarkupStreamFilter,
-} from './openai/tool-text.mjs';
+import { reconcileStreamedText } from './sse/reconcile.mjs';
 import { extractThinkBlocks, ThinkTagStreamFilter } from './openai/think-tags.mjs';
 import crypto from 'node:crypto';
 
 import { buildPrompt } from './prompt/build.mjs';
 import { attachmentHint } from './prompt/special.mjs';
 import { planOverflow } from './prompt/overflow.mjs';
-import { coerceToolCallArguments, getToolSchemas, parseToolCalls } from './prompt/tools.mjs';
-import { hydrateAssistantText, rememberRawText } from './tool-text-cache.mjs';
+import { parseToolCalls, ToolUseStreamFilter } from './prompt/tooluse.mjs';
 
 /**
- * 引擎调用的公共部分：拼 prompt → 图片/超长附件上传 → 调 web.chat → 解析工具调用。
+ * 引擎调用的公共部分：拼 prompt → 图片/超长附件上传 → 调 web.chat → 解析 ?tool_use 工具调用。
  *
  * OpenAI 和 Anthropic 两个协议层只负责请求归一化和响应格式，执行逻辑都在这里，
  * 保证两条链路在「防自造结果」「超长转附件」上的行为完全一致。
@@ -32,7 +25,7 @@ export function createChatRunner({ config, log, web }) {
    * @param {(text: string) => void} [hooks.onContent] 流式正文增量（已过滤协议行）
    * @param {(text: string) => void} [hooks.onReasoning] 流式思考增量
    */
-  return async function runChat(request, { signal, meta = {}, onPrompt, onContent, onReasoning } = {}) {
+  return async function runChat(request, { signal, meta = {}, onPrompt, onContent, onReasoning, onToolCalls } = {}) {
     /**
      * 会话身份 + 增量 prompt 构造器。
      *
@@ -63,21 +56,18 @@ export function createChatRunner({ config, log, web }) {
     const buildDelta = (from, systemExtra = '') => {
       /** 增量只发「还没进过会话的对话」：
        *  服务端会话里已经有 assistant 的回复了，再发一遍会被当成重复输入，
-       *  实测会导致第二次续聊返回空。所以跳过开头的 assistant/tool，从第一条 user 起。
+       *  实测会导致第二次续聊返回空。所以跳过开头的 assistant，从第一条 user 起。
        */
       const tail = (request.messages || []).slice(from);
       const firstUserIdx = tail.findIndex((m) => m?.role === 'user');
       const sliced = firstUserIdx > 0 ? tail.slice(firstUserIdx) : tail;
       const built = buildPrompt({
-        messages: hydrateAssistantText(sliced.length ? sliced : request.messages, config.dataDir),
+        messages: sliced.length ? sliced : request.messages,
         tools: request.tools,
+        toolChoice: request.toolChoice,
         systemExtra,
-        // 续聊只发**新增的消息段落**：header / system / 工具声明 / 协议提示词
-        // 第一轮已经进过这个会话了，由服务端会话保留；再造一遍等于把全量又发一次。
-        toolDeclMode: 'compact',
         sectionsOnly: true,
         promptStyle,
-        protocolMode,
       });
       // buildPrompt 现在返回 { prompt, stats, ... }，续聊只需要字符串
       return typeof built === 'string' ? built : built?.prompt || '';
@@ -87,21 +77,7 @@ export function createChatRunner({ config, log, web }) {
       maxPromptChars,
       maxAttachmentChars,
       overflowToAttachment,
-      toolDeclMode = 'auto',
-      /**
-       * 工具数超过这个值就强制用压缩索引（默认 40）。
-       *
-       * 为什么这是风控问题而不是性能问题：agent 动辄带上百个工具，
-       * 完整 JSON 声明能到 100KB+，而真人网页版从不会出现这种请求。
-       * 日志里 324 个工具 + 19 万字符的 prompt 反复出现，token 随后就被吊销 ——
-       * 服务端看到的不是「一个人在用网页」，而是「一台机器在灌 prompt」。
-       */
-      toolDeclCompactThreshold = 40,
-      /**
-       * 提示词风格：stealth（默认，中性词，不出现 tool/工具 字样）| legacy（直白写法）
-       */
       promptStyle = 'stealth',
-      protocolMode = 'nudge',
     } = config.runtime;
 
     /**
@@ -122,48 +98,16 @@ export function createChatRunner({ config, log, web }) {
 
     const prepare = (systemExtra = '') => {
       activeSystemExtra = systemExtra;
-      const toolCount = Array.isArray(request.tools) ? request.tools.length : 0;
-      // 工具太多直接压缩，别再等「放不下」才压缩（放得下也得压，这是风控红线）
-      const mode =
-        toolDeclMode === 'full' && toolCount > toolDeclCompactThreshold
-          ? 'compact'
-          : toolDeclMode === 'auto' && toolCount > toolDeclCompactThreshold
-            ? 'compact'
-            : toolDeclMode;
-      const build = (declMode) =>
-        buildPrompt({
-          messages: hydrateAssistantText(request.messages, config.dataDir),
-          tools: request.tools,
-          systemExtra,
-          toolDeclMode: declMode,
-          promptStyle,
-          protocolMode,
-        });
-
-      let built = build(mode === 'compact' ? 'compact' : 'full');
-      // 整包进附件时不需要"超长才拆"的判断：正文原样交给附件通道
+      const built = buildPrompt({ messages: request.messages, tools: request.tools, toolChoice: request.toolChoice, systemExtra, promptStyle });
       if (promptAsAttachment) return { built, prompt: built.prompt, attachment: null };
       if (!overflowToAttachment) return { built, prompt: built.prompt, attachment: null };
-
-      // 完整声明就已经放得下：直接用，不做任何压缩
-      if (mode !== 'compact' && built.prompt.length <= maxPromptChars) {
-        return { built, prompt: built.prompt, attachment: null };
-      }
-
-      // auto：需要拆分时改压缩索引，把正文空间腾给对话
-      if (mode === 'auto') {
-        built = build('compact');
-        if (built.prompt.length <= maxPromptChars) {
-          return { built, prompt: built.prompt, attachment: null };
-        }
-      }
-
+      if (built.prompt.length <= maxPromptChars) return { built, prompt: built.prompt, attachment: null };
       const plan = planOverflow(built.prompt, { maxChars: maxPromptChars, maxAttachmentChars });
       return { built, prompt: plan.prompt, attachment: plan.attachment };
     };
 
     const initial = prepare();
-    const { toolNames, stats } = initial.built;
+    const { stats } = initial.built;
     const prompt = initial.prompt;
 
     // 图片：下载/解码 → 传成 DeepSeek 附件 → ref_file_ids
@@ -229,125 +173,14 @@ export function createChatRunner({ config, log, web }) {
     const fileIds = [...imageIds, ...contextIds, ...(await uploadAttachment(initial))];
     onPrompt?.(sendPrompt, { stats, attachment: contextFile });
 
-    const knownTools = toolNames.length ? toolNames : null;
-    const knownToolSet = knownTools ? new Set(knownTools) : null;
-    // 工具声明的 schema：原来 evaluate 只知道工具名，参数类型错了也原样
-    // 发给客户端。现在按声明纠正一次可还原的类型错误（见 tools.mjs）。
-    const toolSchemas = getToolSchemas(request.tools);
-    const finalizeToolCalls = (calls) =>
-      calls.map((call) => {
-        const { arguments: coerced, warnings } = coerceToolCallArguments(call, toolSchemas);
-        if (warnings.length) {
-          log?.warn('工具调用参数与声明不符（已纠正可还原的部分，缺失值未编造）', {
-            name: call.name,
-            warnings,
-          });
-        }
-        return coerced === call.arguments ? call : { ...call, arguments: coerced };
-      });
-
     /**
-     * 把一段原始输出整理成协议无关的语义：有效工具调用 + 干净正文。
-     *
-     * 模型输出的工具调用走 DSML（唯一协议），解析层转成标准 tool_calls；
-     * 旧格式（<tool_call> / 原生 token / 旧版 DO）只做静默兜底，不再记日志；DSML 已不识别。
+     * 解析 ?tool_use{...} 工具调用。没声明工具（或 tool_choice=none）时
+     * 不解析，模型自发输出的 ?tool_use 当普通正文原样返回（见 README）。
      */
-    const evaluate = (text) => {
-      const parsed = parseToolCalls(text, knownTools, { toolSchemas });
-      // 不再做「重复调用抑制」：agent 里同一个调用原样重发是正常操作（每一步之后重新 observe_screen），
-      // 按签名去重会把整轮输出吞成空回答。
-      // 但参数要按声明纠正一次：模型常把数字/布尔/数组写成字符串，见 tools.mjs。
-      const toolCalls = finalizeToolCalls(parsed);
-      const content = stripToolMarkup(text, knownTools);
-
-      // 诊断（只记日志，不改行为）：这一轮既没有正文、也没有工具调用时，客户端收到的是一条
-      // 空 assistant 消息，agent 那边会直接判「模型未返回正文或工具调用」把整轮 loop 判失败。
-      // 两种成因（协议块解析不出 / 工具名不在声明里）以前全是静默的，
-      // 线上只能看到「莫名其妙断了」，所以这里必须把原文与丢弃原因留下来。
-      if (!content.trim() && !toolCalls.length) {
-        log?.warn('这一轮没有解析出正文或工具调用，客户端将收到空回答', {
-          chars: text.length,
-          parsedCalls: parsed.length,
-          knownTools: knownTools?.length ?? 0,
-          sample: text.slice(0, 400),
-        });
-        if (parsed.length) {
-          log?.warn('解析出了工具调用但没交给客户端（不该发生，检查 evaluate 的过滤逻辑）', {
-            names: parsed.map((call) => call.name),
-          });
-        } else {
-          // 原来这里调用了两次 findToolMarkup（一次判空、一次取 kind），
-          // 协议扫描是全文正则，空回答分支下白跑一遍；算一次复用。
-          const blocks = findToolMarkup(text);
-          if (blocks.length) {
-            log?.warn('模型输出了协议块，但没解析出任何工具调用（工具名不在声明里，或 DSML 结构对不上）', {
-              protocolBlocks: blocks.map((block) => block.kind),
-            });
-          }
-        }
-      }
-
-      /**
-       * 模型不用块、改用别的格式描述调用时，这里必须留痕。
-       *
-       * 这些格式我们**不解析**（DSML / XML 标签 / JSON 都丢了），调用等于没发生；
-       * 但如果不记一笔，现场只能看到"模型什么都没干"，查不出是提示词被误解还是模型飘了。
-       */
-      if (!toolCalls.length && Array.isArray(request.tools) && request.tools.length) {
-        // 有工具但没解析出调用：把工具名和模型输出打个头，方便定位是"没吐代码块"还是"名字对不上"
-        const names = request.tools.map((t) => (t?.function ?? t)?.name).filter(Boolean).join(',');
-        log.warn('未识别到工具调用', {
-          tools: names.slice(0, 120),
-          outputHead: String(text || '').replace(/\s+/g, ' ').slice(0, 160),
-        });
-      }
-      if (!toolCalls.length) {
-        const looksJson = /"name"\s*:/.test(text) && /"(arguments|args|input)"\s*:/.test(text);
-        const looksXml = /<[a-zA-Z][\w:-]*\s+[^>]*\bname\s*=/i.test(text);
-        if (looksJson || looksXml) {
-          log?.warn('模型用其它格式描述了调用（JSON / XML），已按约定丢弃', {
-            shape: looksJson ? 'json' : 'xml',
-            sample: text.slice(0, 240),
-          });
-        }
-      }
-
-      // 未知工具名是「模型自己在乱叫」的信号：照实返回（客户端会回一条 unknown tool 让它纠正），
-      // 但不能静默——以前这里连日志都没有，出事只能靠猜。
-      if (toolCalls.length && knownToolSet) {
-        const unknown = toolCalls.filter((call) => !knownToolSet.has(call.name));
-        if (unknown.length) {
-          log?.warn('模型调用了未声明的工具，已照实返回给客户端', {
-            names: unknown.map((call) => call.name),
-            declared: knownTools.length,
-          });
-        }
-      }
-
-      // 记住**模型这一轮的原始输出**（含密文块）：客户端回传 assistant 时 content 常常为空，
-      // 下一轮拼上下文要靠它把"它刚才说过什么、调过什么"补回去。
-      // 存的必须是原文而不是剥离后的正文 —— 剥完就只剩一句"我查一下"，调用记录凭空消失，
-      // 模型下一轮会重新猜参数、重复调用同一个工具。
-      if (toolCalls.length) rememberRawText(toolCalls, text, config.dataDir);
-
-      return {
-        toolCalls,
-        content,
-        // RESULT / 伪造的 ## 段落标题都算「编造协议」
-        fabricated: hasFabricatedProtocol(text),
-      };
-    };
-
-    /** 可见正文为空时，工具调用可能只写在思考里（DeepSeek 的常见行为）：提升成正式调用 */
-    const promoteFromReasoning = (reasoning, reply) => {
-      if (reply.content.trim() || reply.toolCalls.length || !reasoning) return reply;
-      const toolCalls = finalizeToolCalls(parseToolCalls(reasoning, knownTools, { toolSchemas }));
-      return toolCalls.length ? { ...reply, toolCalls } : reply;
-    };
-
-    /** 思考内容里若也伪造了协议（RESULT / 段落标题），出口前清掉 */
-    const cleanReasoning = (reasoning) =>
-      reasoning && hasFabricatedProtocol(reasoning) ? stripToolMarkup(reasoning, knownTools) : reasoning || '';
+    const toolNames =
+      request.tools?.length && request.toolChoice !== 'none' ? request.tools.map((t) => t.name) : [];
+    const evaluate = (text) => parseToolCalls(String(text ?? ''), toolNames);
+    const cleanReasoning = (reasoning) => reasoning || '';
 
     /** 原生 reasoning 与 <ds_think> 里抽出的推理拼接（都为空时返回空串） */
     /**
@@ -421,13 +254,8 @@ export function createChatRunner({ config, log, web }) {
       // 不检测、不中断、不截断：模型写多少就收多少，出口只做协议清洗（RESULT 行从正文里剔掉）
       let result = await run(sendPrompt, fileIds);
       const think = extractThinkBlocks(result.text);
-      let reply = promoteFromReasoning(result.reasoning, evaluate(think.content));
+      const reply = evaluate(think.content);
 
-      if (reply.fabricated) {
-        log?.warn?.('模型输出了自造的工具结果（RESULT），已从正文里剔除', {
-          toolCalls: reply.toolCalls.length,
-        });
-      }
 
       return {
         prompt,
@@ -447,10 +275,9 @@ export function createChatRunner({ config, log, web }) {
       };
     }
 
-    // 流式：先按 <ds_think> 拆思考/正文，再挡旧格式协议块，
-    // 再挡旧格式协议块（<tool_call> / 原生 token / DO），收尾统一核对/补发
+    // 流式：先按 <ds_think> 拆思考/正文，再用 ToolUseStreamFilter 扣住
+    // 疑似 ?tool_use 的增量（确认后转 tool_calls），收尾统一核对/补发
     const thinkFilter = new ThinkTagStreamFilter();
-    const filter = new ToolMarkupStreamFilter({ knownTools });
     let sentContent = '';
     let sentReasoning = '';
     const emitContent = (text) => {
@@ -463,14 +290,18 @@ export function createChatRunner({ config, log, web }) {
       sentReasoning += text;
       onReasoning?.(text);
     };
-    const feedBody = (text) => {
-      if (!text) return;
-      const safe = filter.push(text);
-      if (safe) emitContent(safe);
+    const toolFilter = new ToolUseStreamFilter(toolNames);
+    const streamedToolCalls = [];
+    const emitToolCalls = (calls) => {
+      if (!calls?.length) return;
+      streamedToolCalls.push(...calls);
+      onToolCalls?.(calls);
     };
     const feedContent = (content) => {
       if (!content) return;
-      feedBody(content);
+      const { content: safe, toolCalls } = toolFilter.push(content);
+      if (safe) emitContent(safe);
+      emitToolCalls(toolCalls);
     };
     const feedDelta = (text) => {
       if (!text) return;
@@ -501,16 +332,20 @@ export function createChatRunner({ config, log, web }) {
     const authoritativeText = result.text;
     const finalThink = extractThinkBlocks(authoritativeText);
 
-    const reply = promoteFromReasoning(result.reasoning, evaluate(finalThink.content));
-    if (reply.fabricated) {
-      log?.warn?.('模型输出了自造的工具结果（RESULT），已从流式 content 中剔除', {
-        toolCalls: reply.toolCalls.length,
-      });
-    }
+    const reply = evaluate(finalThink.content);
 
-    // 把被协议块挡住的剩余正文补发出去（有 toolCalls 时也要发：调用之后的自然语言不能丢）
-    const rest = filter.flushRest();
-    if (rest) emitContent(rest);
+    // 权威文本里有、流式增量没吐出来（被截断/扣住）的工具调用，收尾补发；
+    // 流式已发出的不撤回（SSE 不能撤），以已发为准并入结果。
+    const callKey = (c) => `${c.name}\u0000${c.argsRaw ?? JSON.stringify(c.args ?? {})}`;
+    const emittedKeys = streamedToolCalls.map(callKey);
+    const missingCalls = [];
+    for (const call of reply.toolCalls) {
+      const idx = emittedKeys.indexOf(callKey(call));
+      if (idx >= 0) emittedKeys.splice(idx, 1);
+      else missingCalls.push(call);
+    }
+    emitToolCalls(missingCalls);
+    if (streamedToolCalls.length) reply.toolCalls = streamedToolCalls;
 
     // 收尾核对：SSE 一旦发出去就不能撤回，只能补发尾巴。
     // 浏览器 DOM 的 markdown 序列化与模型原始文本经常不是前缀关系（空行/列表符/收尾符），
@@ -528,7 +363,6 @@ export function createChatRunner({ config, log, web }) {
       log?.warn?.('流式正文与权威文本分叉且无法安全补齐，客户端可能缺一段内容', {
         sentChars: sentContent.length,
         finalChars: reply.content.length,
-        toolCalls: reply.toolCalls.length,
       });
     }
 

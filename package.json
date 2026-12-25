@@ -32,7 +32,6 @@
   },
   "dependencies": {
     "imapflow": "^2.11.0",
-    "nodemailer": "^10.5.0",
     "playwright": "^1.49.1"
   }
 }

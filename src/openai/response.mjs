@@ -13,18 +13,21 @@ export function modelsResponse() {
 }
 
 /** 非流式响应 */
-export function buildChatCompletion({ id, model, content, reasoning, toolCalls, finishReason, usage }) {
-  const message = { role: 'assistant', content };
+export const newToolCallId = () => `call_${crypto.randomBytes(12).toString('hex')}`;
+
+/** 内部 toolCalls [{name,args,argsRaw}] -> OpenAI tool_calls */
+export function toOpenAiToolCalls(toolCalls = []) {
+  return toolCalls.map((call) => ({
+    id: call.id ?? newToolCallId(),
+    type: 'function',
+    function: { name: call.name, arguments: call.argsRaw ?? JSON.stringify(call.args ?? {}) },
+  }));
+}
+
+export function buildChatCompletion({ id, model, content, reasoning, finishReason, usage, toolCalls = [] }) {
+  const message = { role: 'assistant', content: toolCalls.length && !content ? null : content };
+  if (toolCalls.length) message.tool_calls = toOpenAiToolCalls(toolCalls);
   if (reasoning) message.reasoning_content = reasoning;
-  if (toolCalls?.length) {
-    message.tool_calls = toolCalls.map((call, index) => ({
-      id: call.id ?? `call_${crypto.randomBytes(8).toString('hex')}`,
-      index,
-      type: 'function',
-      function: { name: call.name, arguments: call.arguments },
-    }));
-    message.content = content ?? '';
-  }
   return {
     id,
     object: 'chat.completion',

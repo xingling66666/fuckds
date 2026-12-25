@@ -1,6 +1,6 @@
 import { ApiError } from '../errors.mjs';
 import { countMessagesTokens, normalizeMessagesRequest } from './request.mjs';
-import { buildMessageResponse, estimateMessageUsage, newMessageId, parseInput, toolUseId } from './response.mjs';
+import { buildMessageResponse, estimateMessageUsage, newMessageId, newToolUseId } from './response.mjs';
 import { AnthropicSse } from './sse.mjs';
 
 /**
@@ -30,27 +30,24 @@ export function createAnthropicHandler({ config, log, runChat, sendJson }) {
         originalChars: info.stats?.chars,
         attachmentChars: info.attachment?.chars ?? 0,
         sections: info.stats?.sections,
-        tools: info.stats?.tools,
       });
 
     if (!request.stream) {
       const result = await runChat(request, { signal: abort.signal, meta: { id }, onPrompt });
-      const stopReason = result.toolCalls.length ? 'tool_use' : 'end_turn';
+      const stopReason = result.toolCalls?.length ? 'tool_use' : 'end_turn';
       const payload = buildMessageResponse({
         id,
         model: request.model,
         content: result.content,
         reasoning: result.reasoning,
-        toolCalls: result.toolCalls,
         stopReason,
+        toolCalls: result.toolCalls ?? [],
         usage: estimateMessageUsage(result.prompt, result.text, result.reasoning),
       });
       log.info('完成（Anthropic）', {
         id,
         chars: result.content.length,
         ms: result.elapsedMs,
-        toolCalls: result.toolCalls.length,
-        fabricated: result.fabricated,
       });
       return sendJson(res, 200, payload);
     }
@@ -106,6 +103,24 @@ export function createAnthropicHandler({ config, log, runChat, sendJson }) {
       });
     };
 
+    const emitToolCalls = (calls) => {
+      ensureStart();
+      for (const call of calls) {
+        openBlock('tool_use', {
+          type: 'tool_use',
+          id: call.id ?? newToolUseId(),
+          name: call.name,
+          input: {},
+        });
+        sse.event('content_block_delta', {
+          type: 'content_block_delta',
+          index: open.index,
+          delta: { type: 'input_json_delta', partial_json: call.argsRaw ?? JSON.stringify(call.args ?? {}) },
+        });
+        closeOpen();
+      }
+    };
+
     const emitText = (text) => {
       ensureStart();
       if (open?.type !== 'text') openBlock('text', { type: 'text', text: '' });
@@ -128,37 +143,13 @@ export function createAnthropicHandler({ config, log, runChat, sendJson }) {
         },
         onContent: emitText,
         onReasoning: emitThinking,
+        onToolCalls: emitToolCalls,
       });
 
-      if (result.fabricated) {
-        log.warn('模型输出了自造的工具结果（RESULT），已从流式内容中剔除（Anthropic）', {
-          id,
-          toolCalls: result.toolCalls.length,
-        });
-      }
 
       ensureStart();
       closeOpen();
 
-      for (const [index, call] of result.toolCalls.entries()) {
-        const blockIndex = nextIndex++;
-        sse.event('content_block_start', {
-          type: 'content_block_start',
-          index: blockIndex,
-          content_block: {
-            type: 'tool_use',
-            id: call.id ?? toolUseId(id, index),
-            name: call.name,
-            input: {},
-          },
-        });
-        sse.event('content_block_delta', {
-          type: 'content_block_delta',
-          index: blockIndex,
-          delta: { type: 'input_json_delta', partial_json: JSON.stringify(parseInput(call.arguments)) },
-        });
-        sse.event('content_block_stop', { type: 'content_block_stop', index: blockIndex });
-      }
 
       // Anthropic 要求至少有一个内容块
       if (nextIndex === 0) {
@@ -166,7 +157,7 @@ export function createAnthropicHandler({ config, log, runChat, sendJson }) {
         closeOpen();
       }
 
-      const stopReason = result.toolCalls.length ? 'tool_use' : 'end_turn';
+      const stopReason = result.toolCalls?.length ? 'tool_use' : 'end_turn';
       const finalUsage = estimateMessageUsage(result.prompt, result.text, result.reasoning);
       sse.event('message_delta', {
         type: 'message_delta',
@@ -179,8 +170,6 @@ export function createAnthropicHandler({ config, log, runChat, sendJson }) {
         id,
         chars: result.content.length,
         ms: result.elapsedMs,
-        toolCalls: result.toolCalls.length,
-        fabricated: result.fabricated,
       });
       sse.end();
     } catch (err) {

@@ -26,8 +26,6 @@ function makeRunner({ capture }) {
       maxPromptChars: 120_000,
       maxAttachmentChars: 200_000,
       overflowToAttachment: false,
-      toolDeclMode: 'auto',
-      toolDeclCompactThreshold: 40,
     },
     deepseek: { sessionReuse: 8, conversationTtlMs: 30 * 60_000 },
   };
@@ -45,7 +43,6 @@ test('续聊第二轮：systemExtra 不炸，且只发增量消息', async () =>
   ];
   const request = {
     messages,
-    tools: [],
     thinking: false,
     search: false,
     stream: false,
@@ -70,9 +67,9 @@ test('续聊第二轮：systemExtra 不炸，且只发增量消息', async () =>
 
   // 关键：这里会调用 buildDelta —— 之前的 bug 就在这里抛 systemExtra is not defined
   const delta = capture[1].buildDelta(3);
-  assert.ok(delta && typeof delta.prompt === 'string');
-  assert.match(delta.prompt, /第二问/);
-  assert.equal(/第一问/.test(delta.prompt), false, '增量里不该重复第一问');
+  assert.equal(typeof delta, 'string');
+  assert.match(delta, /第二问/);
+  assert.equal(/第一问/.test(delta), false, '增量里不该重复第一问');
 
   // 带 systemExtra 的场景也不能炸
   const third = await runChat(
@@ -81,7 +78,7 @@ test('续聊第二轮：systemExtra 不炸，且只发增量消息', async () =>
   );
   assert.equal(third.text, '好的');
   const delta3 = capture[2].buildDelta(5);
-  assert.ok(delta3.prompt.length > 0);
+  assert.ok(delta3.length > 0);
 });
 
 test('指标：引擎返回 upstreamPromptChars / fullPromptChars / continuous，日志不再骗人', async () => {
@@ -98,8 +95,6 @@ test('指标：引擎返回 upstreamPromptChars / fullPromptChars / continuous�
       maxPromptChars: 120_000,
       maxAttachmentChars: 200_000,
       overflowToAttachment: false,
-      toolDeclMode: 'auto',
-      toolDeclCompactThreshold: 40,
     },
     deepseek: { sessionReuse: 8, conversationTtlMs: 30 * 60_000 },
   };

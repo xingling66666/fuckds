@@ -1,6 +1,8 @@
 import { ApiError } from '../errors.mjs';
 import { collectImages } from '../openai/request.mjs';
 import { buildPrompt } from '../prompt/build.mjs';
+import { normalizeAnthropicTools } from '../prompt/tooluse.mjs';
+import { normalizeToolChoice } from '../openai/request.mjs';
 import { estimateTokens } from '../util.mjs';
 
 /**
@@ -58,7 +60,6 @@ export function normalizeMessagesRequest(body, config) {
     model,
     messages,
     images: collectImages(messages),
-    tools: normalizeTools(body.tools),
     stream: Boolean(body.stream),
     streamIncludeUsage: false,
     // 网页版不能调采样参数，这些字段接受但忽略，保持客户端兼容
@@ -69,8 +70,9 @@ export function normalizeMessagesRequest(body, config) {
       'max_tokens',
       'stop_sequences',
       'metadata',
-      'tool_choice',
     ].filter((key) => body[key] !== undefined),
+    tools: normalizeAnthropicTools(body.tools),
+    toolChoice: normalizeAnthropicToolChoice(body.tool_choice),
     thinking: resolveThinking(body, model, config),
     search: config.deepseek.search,
   };
@@ -79,7 +81,7 @@ export function normalizeMessagesRequest(body, config) {
 /** count_tokens 接口：按拼出来的 prompt 估算，和实际请求用的是同一套拼装逻辑 */
 export function countMessagesTokens(body, config) {
   const request = normalizeMessagesRequest(body, config);
-  const built = buildPrompt({ messages: request.messages, tools: request.tools });
+  const built = buildPrompt({ messages: request.messages, tools: request.tools, toolChoice: request.toolChoice });
   return estimateTokens(built.prompt);
 }
 
@@ -127,12 +129,9 @@ function userMessages(content, index) {
       continue;
     }
     if (block.type === 'tool_result') {
+      // 拆成独立 tool 消息，拼 prompt 时回写成 `Tool:` 开头的结果段
       flush();
-      out.push({
-        role: 'tool',
-        tool_call_id: typeof block.tool_use_id === 'string' ? block.tool_use_id : '',
-        content: toolResultText(block),
-      });
+      out.push({ role: 'tool', tool_call_id: block.tool_use_id ?? '', content: toolResultText(block) });
       continue;
     }
     // thinking / document / server_tool_use 等块忽略：网页版用不到
@@ -145,28 +144,28 @@ function userMessages(content, index) {
 function assistantMessage(content, index) {
   const texts = [];
   const toolCalls = [];
-
   for (const block of blocksOf(content, index)) {
-    if (block.type === 'text') {
-      if (typeof block.text === 'string' && block.text) texts.push(block.text);
-      continue;
-    }
-    if (block.type === 'tool_use') {
-      if (typeof block.name !== 'string' || !block.name.trim()) {
-        throw new ApiError(400, `messages[${index}] 的 tool_use 块缺少 name`, { code: 'invalid_tools' });
-      }
-      const call = {
+    if (block.type === 'text' && typeof block.text === 'string' && block.text) texts.push(block.text);
+    if (block.type === 'tool_use' && typeof block.name === 'string' && block.name) {
+      toolCalls.push({
+        id: block.id ?? '',
         type: 'function',
-        function: { name: block.name.trim(), arguments: JSON.stringify(block.input ?? {}) },
-      };
-      if (typeof block.id === 'string' && block.id) call.id = block.id;
-      toolCalls.push(call);
+        function: { name: block.name, arguments: JSON.stringify(block.input ?? {}) },
+      });
     }
   }
-
   const message = { role: 'assistant', content: texts.join('\n') };
   if (toolCalls.length) message.tool_calls = toolCalls;
   return message;
+}
+
+/** Anthropic tool_choice: {type:'auto'|'any'|'tool'|'none', name?} -> 统一语义 */
+function normalizeAnthropicToolChoice(choice) {
+  if (!choice || typeof choice !== 'object') return normalizeToolChoice(choice);
+  if (choice.type === 'any') return 'required';
+  if (choice.type === 'tool' && typeof choice.name === 'string' && choice.name.trim()) return choice.name.trim();
+  if (choice.type === 'none') return 'none';
+  return 'auto';
 }
 
 function imageUrlOf(block, index) {
@@ -199,24 +198,6 @@ function toolResultText(block) {
   }
   if (content === undefined || content === null) return '';
   return JSON.stringify(content);
-}
-
-function normalizeTools(tools) {
-  if (!Array.isArray(tools)) return [];
-  return tools.map((tool, index) => {
-    const fn = tool?.function ?? tool;
-    if (!fn || typeof fn.name !== 'string' || !fn.name.trim()) {
-      throw new ApiError(400, `tools[${index}] 缺少 name`, {
-        code: 'invalid_tools',
-        param: `tools[${index}]`,
-      });
-    }
-    const out = { type: 'function', function: { name: fn.name.trim() } };
-    if (fn.description) out.function.description = String(fn.description);
-    const parameters = fn.parameters ?? fn.input_schema;
-    if (parameters && typeof parameters === 'object') out.function.parameters = parameters;
-    return out;
-  });
 }
 
 function resolveThinking(body, model, config) {

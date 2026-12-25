@@ -29,7 +29,7 @@ export class UpstreamError extends ApiError {
 
 export class AuthExpiredError extends UpstreamError {
   constructor(
-    message = 'DeepSeek 登录态无效或已过期，请重新执行 `npm run auth -- <userToken>` 写入 token',
+    message = 'DeepSeek 登录态无效或已过期，请到后台「账号」页重新用账号密码登录',
   ) {
     super(message, { status: 503, code: 'deepseek_auth_required' });
     this.name = 'AuthExpiredError';

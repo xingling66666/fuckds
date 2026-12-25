@@ -150,7 +150,7 @@ export function planOverflow(prompt, options = {}) {
     throw new PromptTooLongError(
       `工具声明/system 太长：正文可用空间只剩 ${budget} 字符（上限 ${maxChars}），无法保留任何对话内容。` +
         '工具声明不会再被挪进附件（否则模型看不到 schema 会乱调工具）；' +
-        '请改用 TOOL_DECL_MODE=compact 压缩工具声明，或减少工具数量。',
+        '请缩短对话历史后重试。',
     );
   }
 

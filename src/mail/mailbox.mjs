@@ -1,5 +1,4 @@
 import { ImapFlow } from 'imapflow';
-import nodemailer from 'nodemailer';
 import { getAccessToken } from './oauth.mjs';
 import { listRecent, listRecentLegacy, looksOpaque } from './graph.mjs';
 
@@ -552,16 +551,3 @@ export async function waitForCode({
   throw new Error(`等验证码超时${lastError ? `：${lastError.message}` : ''}`);
 }
 
-/** SMTP 发一封信（自测 / 告警用；登录流程本身不需要发信） */
-export async function sendMail({ cfg = readMailConfig(), to, subject, text, html }, log = () => {}) {
-  if (!mailConfigured(cfg)) throw new Error('邮箱未配置：请设置 MAIL_USER / MAIL_PASS');
-  const transport = nodemailer.createTransport({
-    host: cfg.smtp.host,
-    port: cfg.smtp.port,
-    secure: cfg.smtp.secure,
-    auth: { user: cfg.user, pass: cfg.pass },
-  });
-  const info = await transport.sendMail({ from: cfg.from, to, subject, text, html });
-  log(`邮件已发送 messageId=${info.messageId}`);
-  return info;
-}

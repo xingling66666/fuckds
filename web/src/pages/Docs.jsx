@@ -60,23 +60,8 @@ for chunk in stream:
     print(chunk.choices[0].delta.content or "", end="", flush=True)`}
           />
         </DocSection>
-        <DocSection title="工具调用（tools）">
-          <CodeBlock
-            code={`curl -N http://127.0.0.1:8787/v1/chat/completions \\
-  -H "Content-Type: application/json" \\
-  -d '{
-    "model": "deepseek-flash",
-    "messages": [{"role": "user", "content": "看看内核版本"}],
-    "tools": [{
-      "type": "function",
-      "function": {
-        "name": "exec_shell",
-        "description": "Exec shell command",
-        "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
-      }
-    }]
-  }'`}
-          />
+        <DocSection title="联网搜索">
+          <p>请求里加 <code>"search": true</code>（或后台设置里打开「智能搜索」）即可让网页版联网搜索。工具调用走 <code>?tool_use{"{工具名;{JSON参数}}"}</code> 格式：请求带 <code>tools</code> 即可，响应转成标准 tool_calls / tool_use 块。</p>
         </DocSection>
       </Card>
 
@@ -109,58 +94,14 @@ print(msg.content[0].text)`}
         </DocSection>
       </Card>
 
-      <Card title="Prompt 协议">
-        <DocSection>
-          <p>
-            每条请求都是一次全新的网页对话，历史由服务端拼成一条 prompt。段落顺序固定：
-          </p>
-          <CodeBlock
-            code={`# Messages:
-## System
-…客户端传入的 system…
-## Tools
-function exec_shell(pars) {
-  // Exec shell command
-  // pars: {"type":"object","properties":{"command":{"type":"string"}}}
-}
-## System
-…自带的特殊 token 声明 / OTML 工具调用规范…
-## User
-…历史用户消息…
-## Assistant
-…模型历史回答…
-## OTC
-{"name":"exec_shell","args":{"command":"uname -a"}}
-## OTCR
-{"name":"exec_shell","result":"Linux …"}
-## User
-…要回答的问题（离生成位置最近）…`}
-          />
-          <p>
-            <strong>工具调用由模型按 OTML（Opends Tool Call Language）输出</strong>：调用必须包在 <code>```otml</code> 围栏代码块里（块外代码按普通正文处理），
-            服务端解析成标准 <code>tool_calls</code> / <code>tool_use</code>，并从 <code>content</code> / SSE 里剔除；
-            历史里绝不回写 OTML，历史工具调用统一放在 <code>## OTC</code> 段里。
-          </p>
-          <CodeBlock
-            code={`\`\`\`otml
-exec_shell({command:"uname -a", timeout:10});
-read_file({path:"/etc/hosts"});
-\`\`\``}
-          />
-          <p>
-            <strong>工具结果单独成段</strong>（<code>## OTCR</code>），不并进 <code>## Assistant</code>，
-            模型没有可模仿的「自己写结果」样板。旧格式（DSML / &lt;tool_call&gt; / 原生 token / 旧版 DO）仅作静默兜底解析。
-          </p>
-        </DocSection>
-      </Card>
 
       <Card title="号池与限流">
         <DocSection>
           <ul style={{ margin: 0, paddingLeft: 20, lineHeight: 1.9, fontSize: 13 }}>
-            <li>DeepSeek 网页按「窗口内消息条数」限流，不是按发送间隔。多准备几个 userToken 撞限流自动换号。</li>
+            <li>DeepSeek 网页按「窗口内消息条数」限流，不是按发送间隔。多准备几个账号撞限流自动换号。</li>
             <li>账号被限流会进入冷却（<code>ACCOUNT_COOLDOWN_MS</code>），池里全冷却时最多等 <code>MAX_COOLDOWN_WAIT_MS</code>，超过返回 429。</li>
-            <li>登录态失效的号会被停用，直到换 token 或重启进程。</li>
-            <li>换号：到「账号」页粘贴保存 → 重启服务生效。</li>
+            <li>登录态失效的号会被停用，重新用账号密码登录即可。</li>
+            <li>加号：到「账号」页填账号密码登录，会话自动保存进号池。</li>
           </ul>
         </DocSection>
       </Card>
@@ -170,7 +111,7 @@ read_file({path:"/etc/hosts"});
           <p>
             网页输入框单次上限约 10 万字。拼接后的 prompt 超限时，较早的对话会拆成一个 <code>context-*.txt</code> 附件，
             用 <code>ref_file_ids</code> 注入，正文保留最近的段落；正文里会放一段 <code>## CONTEXT_ATTACHMENT</code> 说明。
-            客户端 system 在空间不足时可以拆进附件；工具声明永不进附件，放不下会明确报错并提示改用 compact 模式。
+            客户端 system 在空间不足时可以拆进附件。
           </p>
         </DocSection>
       </Card>
@@ -181,9 +122,8 @@ read_file({path:"/etc/hosts"});
           <CodeBlock
             code={`GET  /admin/api/overview          服务状态 / 账号池 / 运行环境
 GET  /admin/api/accounts          号池（运行中 + 已保存）
-POST /admin/api/accounts          保存 token  {tokens, mode: append|replace}
-POST /admin/api/accounts/verify   校验登录态 {tokens}
-POST /admin/api/accounts/remove   删除已保存 token {index}
+POST /admin/api/login             账号密码登录 {email, password}
+POST /admin/api/accounts/remove   删除已保存账号 {index}
 GET  /admin/api/config            读取可改配置
 PUT  /admin/api/config            写入 SQLite data/config.db {values}，保存即生效
 GET  /admin/api/logs?lines=300    读日志尾部
@@ -199,7 +139,6 @@ POST /admin/api/restart           重启服务`}
 npm run down        # 停止
 npm run status      # 查看状态
 node scripts/server-ctl.mjs restart   # 重启
-npm run auth -- <userToken>           # 命令行写 token（等价于后台「账号」页）
 npm run smoke       # 端到端自检（会真的访问 DeepSeek）`}
           />
         </DocSection>

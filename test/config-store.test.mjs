@@ -186,7 +186,6 @@ test('applyConfigValues：原地热更运行中 config（后台保存路径）',
       MAX_PROMPT_CHARS: '5000',
       MAX_ATTACHMENT_CHARS: '7000',
       OVERFLOW_TO_ATTACHMENT: 'false',
-      TOOL_DECL_MODE: 'compact',
       REQUEST_TIMEOUT_MS: '120000',
       FIRST_TOKEN_TIMEOUT_MS: '45000',
       ACCOUNT_COOLDOWN_MS: '12345',
@@ -207,7 +206,6 @@ test('applyConfigValues：原地热更运行中 config（后台保存路径）',
     assert.equal(config.runtime.maxPromptChars, 5000);
     assert.equal(config.runtime.maxAttachmentChars, 7000);
     assert.equal(config.runtime.overflowToAttachment, false);
-    assert.equal(config.runtime.toolDeclMode, 'compact');
     assert.equal(config.runtime.requestTimeoutMs, 120_000);
     assert.equal(config.runtime.firstTokenTimeoutMs, 45_000);
     assert.equal(config.runtime.accountCooldownMs, 12_345);
@@ -216,10 +214,9 @@ test('applyConfigValues：原地热更运行中 config（后台保存路径）',
     assert.equal(config.server.cors, 'https://example.test');
 
     // 非法值不能把已有配置改坏
-    applyConfigValues(config, { PORT: 'abc', CONCURRENCY: '0', TOOL_DECL_MODE: 'nonsense', DEEPSEEK_SEARCH: 'maybe?' });
+    applyConfigValues(config, { PORT: 'abc', CONCURRENCY: '0', DEEPSEEK_SEARCH: 'maybe?' });
     assert.equal(config.server.port, 8787);
     assert.equal(config.runtime.concurrency, 1);
-    assert.equal(config.runtime.toolDeclMode, 'compact');
     // 旧 bool 语义：非空非真值字符串按 false 处理
     assert.equal(config.deepseek.search, false);
 
@@ -234,7 +231,6 @@ test('applyConfigValues：原地热更运行中 config（后台保存路径）',
     const reloaded = loadConfig({ DATA_DIR: dataDir }, { store });
     assert.equal(reloaded.server.apiKey, 'hot-key-123');
     assert.equal(reloaded.runtime.maxPromptChars, 5000);
-    assert.equal(reloaded.runtime.toolDeclMode, 'compact');
   } finally {
     safeClose(store);
   }
