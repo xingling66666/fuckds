@@ -98,6 +98,9 @@ export function buildBrowserHeaders({
   locale = 'zh_CN',
   timezoneOffsetSec,
   withAuthorization = true,
+  clientVersion = '2.8.0',
+  deviceModel = '',
+  cookie = '',
   extra = {},
 }) {
   const { profile } = resolveProfile(profileName);
@@ -128,11 +131,13 @@ export function buildBrowserHeaders({
     'x-client-locale': locale,
     'x-client-platform': 'web',
     'x-client-timezone-offset': String(timezoneOffsetSec),
-    'x-client-version': '2.7.0',
+    'x-client-version': clientVersion,
     'x-device-id': deviceId,
+    'x-device-model': deviceModel,
   };
 
   if (withAuthorization && token) headers.authorization = `Bearer ${token}`;
+  if (cookie) headers.cookie = cookie;
 
   // 注意：不要在这里加 x-requested-with。
   // 抓包里的 mark.via 是 Via 浏览器的特有标识，普通 Chrome 不会有；
@@ -200,6 +205,7 @@ export async function runColdStartSequence({
   baseUrl,
   headers,
   deviceId,
+  declareDevice = false,
   log = { info() {}, warn() {}, debug() {} },
   fetchImpl = fetch,
 }) {
@@ -232,15 +238,17 @@ export async function runColdStartSequence({
     return res.ok ? res.json() : null;
   });
 
-  // 2) 设备校验
-  await quiet('check_device', async () => {
-    const res = await fetchImpl(`${baseUrl}/api/v0/users/auth_token/check_device`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ device_id: deviceId, device_model: '' }),
+  // 2) 设备校验：只有设备来源可信（login/synced）才声明，否则服务端可能直接吊销 token
+  if (declareDevice) {
+    await quiet('check_device', async () => {
+      const res = await fetchImpl(`${baseUrl}/api/v0/users/auth_token/check_device`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ device_id: deviceId, device_model: '' }),
+      });
+      return res.ok ? res.json() : null;
     });
-    return res.ok ? res.json() : null;
-  });
+  }
 
   // 3) 配置回执：上报本地已知配置项 ID
   const settingsIds = pickSettingsIds(settings);

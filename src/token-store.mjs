@@ -27,7 +27,10 @@ CREATE TABLE IF NOT EXISTS tokens (
   pool TEXT NOT NULL DEFAULT 'main',
   status TEXT NOT NULL DEFAULT 'ok',
   revoked_at TEXT,
-  revoked_reason TEXT
+  revoked_reason TEXT,
+  shumei_device_id TEXT,
+  ds_did TEXT,
+  cookies TEXT
 )`;
 
 /** 号池分两类：
@@ -61,6 +64,9 @@ export function openTokenStore({ dataDir } = {}) {
     "ALTER TABLE tokens ADD COLUMN status TEXT NOT NULL DEFAULT 'ok'",
     'ALTER TABLE tokens ADD COLUMN revoked_at TEXT',
     'ALTER TABLE tokens ADD COLUMN revoked_reason TEXT',
+    'ALTER TABLE tokens ADD COLUMN shumei_device_id TEXT',
+    'ALTER TABLE tokens ADD COLUMN ds_did TEXT',
+    'ALTER TABLE tokens ADD COLUMN cookies TEXT',
   ]) {
     try {
       db.exec(sql);
@@ -70,7 +76,7 @@ export function openTokenStore({ dataDir } = {}) {
   }
 
   const COLS =
-    "token, created_at, source, device_id, note, COALESCE(pool, 'main') AS pool, COALESCE(status, 'ok') AS status, revoked_at, revoked_reason";
+    "token, created_at, source, device_id, note, COALESCE(pool, 'main') AS pool, COALESCE(status, 'ok') AS status, revoked_at, revoked_reason, shumei_device_id, ds_did, cookies";
   const selectAll = db.prepare(`SELECT ${COLS} FROM tokens ORDER BY created_at ASC`);
   const selectByPool = db.prepare(
     `SELECT ${COLS} FROM tokens WHERE COALESCE(pool,'main') = ? ORDER BY created_at ASC`,
@@ -84,12 +90,16 @@ export function openTokenStore({ dataDir } = {}) {
   );
   const setPoolStmt = db.prepare("UPDATE tokens SET pool = ? WHERE token = ?");
   const upsert = db.prepare(`
-    INSERT INTO tokens (token, created_at, source, device_id, note, pool) VALUES (?, ?, ?, ?, ?, COALESCE(?, 'main'))
+    INSERT INTO tokens (token, created_at, source, device_id, note, pool, shumei_device_id, ds_did, cookies)
+    VALUES (?, ?, ?, ?, ?, COALESCE(?, 'main'), ?, ?, ?)
     ON CONFLICT(token) DO UPDATE SET
       source = COALESCE(excluded.source, tokens.source),
       device_id = COALESCE(excluded.device_id, tokens.device_id),
       note = COALESCE(excluded.note, tokens.note),
-      pool = COALESCE(excluded.pool, tokens.pool)
+      pool = COALESCE(excluded.pool, tokens.pool),
+      shumei_device_id = COALESCE(excluded.shumei_device_id, tokens.shumei_device_id),
+      ds_did = COALESCE(excluded.ds_did, tokens.ds_did),
+      cookies = COALESCE(excluded.cookies, tokens.cookies)
   `);
   const del = db.prepare('DELETE FROM tokens WHERE token = ?');
   const delOthers = db.prepare('DELETE FROM tokens WHERE token NOT IN (SELECT value FROM json_each(?))');
@@ -110,6 +120,9 @@ export function openTokenStore({ dataDir } = {}) {
         status: row.status || 'ok',
         revokedAt: row.revoked_at || null,
         revokedReason: row.revoked_reason || null,
+        shumeiDeviceId: row.shumei_device_id || null,
+        dsDid: row.ds_did || null,
+        cookies: row.cookies || null,
       }));
     },
     get(token) {
@@ -125,6 +138,9 @@ export function openTokenStore({ dataDir } = {}) {
         status: row.status || 'ok',
         revokedAt: row.revoked_at || null,
         revokedReason: row.revoked_reason || null,
+        shumeiDeviceId: row.shumei_device_id || null,
+        dsDid: row.ds_did || null,
+        cookies: row.cookies || null,
       };
     },
     /** 标记吊销（已吊销则幂等），返回是否本次新打标 */
@@ -163,11 +179,39 @@ export function openTokenStore({ dataDir } = {}) {
       return out;
     },
     /** 加入（已存在则只补全元数据），返回是否新增 */
-    add(token, { source = null, deviceId = null, note = null, createdAt = null, pool = 'main' } = {}) {
+    add(
+      token,
+      {
+        source = null,
+        deviceId = null,
+        note = null,
+        createdAt = null,
+        pool = 'main',
+        shumeiDeviceId = null,
+        dsDid = null,
+        cookies = null,
+      } = {},
+    ) {
       const value = String(token || '').trim();
       if (!value) throw new Error('token 不能为空');
       const existed = Boolean(selectOne.get(value));
-      upsert.run(value, createdAt || new Date().toISOString(), source, deviceId, note, POOLS.includes(pool) ? pool : 'main');
+      const cookiesText =
+        cookies === null || cookies === undefined
+          ? null
+          : typeof cookies === 'string'
+            ? cookies
+            : JSON.stringify(cookies);
+      upsert.run(
+        value,
+        createdAt || new Date().toISOString(),
+        source,
+        deviceId,
+        note,
+        POOLS.includes(pool) ? pool : 'main',
+        shumeiDeviceId,
+        dsDid,
+        cookiesText,
+      );
       return !existed;
     },
     remove(token) {
@@ -176,7 +220,19 @@ export function openTokenStore({ dataDir } = {}) {
     /** 用给定列表「替换全部」（与后台的 replace 语义一致） */
     replaceAll(tokens, meta = {}) {
       const now = new Date().toISOString();
-      for (const token of tokens) upsert.run(String(token), now, meta.source ?? null, meta.deviceId ?? null, meta.note ?? null);
+      for (const token of tokens) {
+        upsert.run(
+          String(token),
+          now,
+          meta.source ?? null,
+          meta.deviceId ?? null,
+          meta.note ?? null,
+          'main',
+          meta.shumeiDeviceId ?? null,
+          meta.dsDid ?? null,
+          meta.cookies ? (typeof meta.cookies === 'string' ? meta.cookies : JSON.stringify(meta.cookies)) : null,
+        );
+      }
       delOthers.run(JSON.stringify(tokens.map(String)));
       return tokens.length;
     },
@@ -199,9 +255,20 @@ export function importFromAuthFile(store, authFile) {
     if (parsed.token) list.push(parsed.token);
     const unique = [...new Set(list.map((t) => String(t).trim()).filter(Boolean))];
     const savedAt = parsed.savedAt || null;
+    const cookies = parsed.cookies ? JSON.stringify(parsed.cookies) : null;
     let added = 0;
     for (const token of unique) {
-      if (store.add(token, { source: 'auth.json', createdAt: savedAt })) added += 1;
+      if (
+        store.add(token, {
+          source: 'auth.json',
+          createdAt: savedAt,
+          deviceId: parsed.deviceId || null,
+          shumeiDeviceId: parsed.shumeiDeviceId || null,
+          dsDid: parsed.dsDid || null,
+          cookies,
+        })
+      )
+        added += 1;
     }
     return added;
   } catch {

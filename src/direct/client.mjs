@@ -1,17 +1,29 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
-import { ApiError, AuthExpiredError, PromptTooLongError, RateLimitError, TimeoutError, UpstreamError } from '../errors.mjs';
+import {
+  ApiError,
+  AuthExpiredError,
+  PromptTooLongError,
+  RateLimitError,
+  RiskError,
+  TimeoutError,
+  UpstreamError,
+} from '../errors.mjs';
 import { sleep } from '../util.mjs';
 import { AccountPool } from './account-pool.mjs';
 import {
   buildBrowserHeaders,
   buildUploadHeaders,
+  DEVICE_PROFILES,
   padPowDuration,
   runColdStartSequence,
   typingDelay,
 } from './fingerprint.mjs';
 import { PowSolver } from './pow.mjs';
 import { openTokenStore } from '../token-store.mjs';
+import { buildHumanEvents, loadOrCreateDsDid, postTelemetry, trackerEnrich } from './telemetry.mjs';
 const sha1 = (text) => crypto.createHash('sha1').update(String(text)).digest('hex');
 
 /**
@@ -91,6 +103,24 @@ export function isAccountScopedFailure(err) {
 }
 
 /**
+ * 把上游业务码映射成风控类型（供 RiskError 与账号处置使用）。
+ * 返回 null 表示不是风控码。
+ */
+export function riskFromCode(code, message = '') {
+  const c = Number(code);
+  if (c === 40012) return { kind: 'banned', cooldownMs: 30 * 24 * 60 * 60_000 };
+  if (c === 50006) return { kind: 'muted', cooldownMs: 30 * 60_000 };
+  if (c === 40029) return { kind: 'ip_restricted', cooldownMs: 30 * 60_000 };
+  if (c === 40303 || c === 40304) return { kind: 'challenge', cooldownMs: 15 * 60_000 };
+  const text = String(message || '');
+  if (/USER_IS_BANNED|封禁|停用|banned/i.test(text)) return { kind: 'banned', cooldownMs: 30 * 24 * 60 * 60_000 };
+  if (/MUTED|禁言|muted/i.test(text)) return { kind: 'muted', cooldownMs: 30 * 60_000 };
+  if (/IP_ACCESS_RESTRICTED|IP.*(限制|受限)/i.test(text)) return { kind: 'ip_restricted', cooldownMs: 30 * 60_000 };
+  if (/人机|验证|captcha|challenge/i.test(text)) return { kind: 'challenge', cooldownMs: 15 * 60_000 };
+  return null;
+}
+
+/**
  * PoW header 缓存的安全余量（毫秒）。
  *
  * create_pow_challenge 返回的 challenge 带 expire_at：过期后服务端会拒收
@@ -138,6 +168,7 @@ export class DirectEngine {
       tokens: this.tokens,
       dataDir: config.dataDir,
       logger,
+      metaByToken: this.#metaByToken(),
       // 判失效就写库打标 → 之后重建号池时自然跳过，不需要轮询探活
       onAuthFailure: (token, reason) => {
         try {
@@ -170,10 +201,50 @@ export class DirectEngine {
      * - accountIndex：会话绑定的账号（会话是账号私有的，换号必须重建）
      */
     this.sessions = new Map();
-    this.sessionTtlMs = 30 * 60_000;
+    this.sessionTtlMs = config.deepseek.conversationTtlMs || 30 * 60_000;
     this.sessionMax = 500;
     this.closed = false;
     this.coldStarted = false;
+    /** 行为统计（/healthz 与后台诊断展示） */
+    this.usageShape = { requests: 0, bigRequests: 0, throttles: 0, maxPromptChars: 0, windowChars: 0 };
+    this.windowChars = [];
+    this._proxyAgents = new Map();
+    this._proxyModule = undefined;
+  }
+
+  /** 从号池库 / auth.json 汇总每个 token 的设备与遥测元数据 */
+  #metaByToken() {
+    const map = {};
+    try {
+      const store = openTokenStore({ dataDir: this.config.dataDir });
+      for (const row of store.list()) {
+        map[row.token] = {
+          deviceId: row.deviceId,
+          shumeiDeviceId: row.shumeiDeviceId,
+          dsDid: row.dsDid,
+          cookies: row.cookies,
+        };
+      }
+    } catch {
+      /* 库不可用时退回 auth.json */
+    }
+    try {
+      const auth = JSON.parse(fs.readFileSync(this.config.authFile, 'utf8'));
+      const tokens = [auth.token, ...(auth.tokens || [])].filter(Boolean);
+      for (const token of tokens) {
+        if (map[token]?.deviceId && map[token]?.shumeiDeviceId) continue;
+        map[token] = {
+          ...map[token],
+          deviceId: map[token]?.deviceId || auth.deviceId || null,
+          shumeiDeviceId: map[token]?.shumeiDeviceId || auth.shumeiDeviceId || null,
+          dsDid: map[token]?.dsDid || auth.dsDid || null,
+          cookies: map[token]?.cookies || auth.cookies || null,
+        };
+      }
+    } catch {
+      /* auth.json 不存在 */
+    }
+    return map;
   }
 
   /* ------------------------------------------------------------------ */
@@ -203,13 +274,15 @@ export class DirectEngine {
   }
 
   async #coldStart(account) {
-    if (this.coldStarted || this.closed) return;
-    this.coldStarted = true;
+    if (account.coldStarted || this.closed) return;
+    account.coldStarted = true;
     const { did } = await runColdStartSequence({
       baseUrl: this.baseUrl,
       headers: this.#headers(account),
       deviceId: account.deviceId,
+      declareDevice: this.config.deepseek.coldStartDeclareDevice === true,
       log: this.log,
+      fetchImpl: await this.#fetchImplFor(account),
     });
     account.did = did;
     this.log.debug(`账号 #${account.index + 1} 冷启动完成`, { did });
@@ -233,7 +306,12 @@ export class DirectEngine {
     let list = Array.isArray(tokens) ? tokens.filter(Boolean) : null;
     if (allowEmpty && Array.isArray(list)) {
       const unique0 = [...new Set(list)];
-      this.pool = new AccountPool({ tokens: unique0, dataDir: this.config.dataDir, logger: this.log });
+      this.pool = new AccountPool({
+        tokens: unique0,
+        dataDir: this.config.dataDir,
+        logger: this.log,
+        metaByToken: this.#metaByToken(),
+      });
       this.tokens = unique0;
       this.config.deepseek.token = unique0[0] || '';
       this.config.deepseek.tokens = unique0;
@@ -260,6 +338,7 @@ export class DirectEngine {
       tokens: unique,
       dataDir: this.config.dataDir,
       logger: this.log,
+      metaByToken: this.#metaByToken(),
       onAuthFailure: (token, reason) => {
         try {
           const store = openTokenStore({ dataDir: this.config.dataDir });
@@ -275,6 +354,11 @@ export class DirectEngine {
       const prev = before.get(account.token);
       if (!prev) continue;
       if (prev.deviceId) account.deviceId = prev.deviceId;
+      if (prev.shumeiDeviceId) account.shumeiDeviceId = prev.shumeiDeviceId;
+      if (prev.dsDid) account.dsDid = prev.dsDid;
+      if (prev.cookies?.length) account.cookies = prev.cookies;
+      if (prev.uid) account.uid = prev.uid;
+      if (prev.coldStarted) account.coldStarted = prev.coldStarted;
       account.cooldownUntil = prev.cooldownUntil;
       account.limitedCount = prev.limitedCount;
       account.errorCount = prev.errorCount;
@@ -310,7 +394,7 @@ export class DirectEngine {
       return { ok: false, code: 40002, msg: '还没有配置 token', url: undefined };
     }
     try {
-      const res = await fetch(`${this.baseUrl}/api/v0/users/current`, {
+      const res = await this.#fetch(target, `${this.baseUrl}/api/v0/users/current`, {
         method: 'GET',
         headers: this.#headers(target),
       });
@@ -345,6 +429,19 @@ export class DirectEngine {
       queued: 0,
       token: this.tokens.length > 0,
       accounts: this.pool.status(),
+      exits: (this.config.deepseek.proxies || []).length
+        ? this.config.deepseek.proxies.map(String)
+        : ['本机 IP（同 IP 多号是高危形态）'],
+      pacing: {
+        minRequestIntervalMs: this.config.runtime.minRequestIntervalMs,
+        requestJitterMs: this.config.runtime.requestJitterMs,
+        burstMax: this.config.runtime.burstMax,
+        burstWindowMs: this.config.runtime.burstWindowMs,
+        dailyMax: this.config.runtime.dailyMax,
+        activeHours: this.config.runtime.activeHours,
+        maxAccountSwitches: this.config.runtime.maxAccountSwitches,
+      },
+      usageShape: this.usageShape,
     };
   }
 
@@ -373,7 +470,11 @@ export class DirectEngine {
   }) {
     // 续聊：命中粘性会话就只发增量（服务端已有上下文），并把 parent_message_id 接上
     let reuse = null;
-    if (conversationKey && this.config.runtime.stickyChat === true) {
+    if (
+      conversationKey &&
+      this.config.runtime.stickyChat !== false &&
+      (this.config.deepseek.sessionReuse ?? 8) > 0
+    ) {
       const entry = this.sessions.get(conversationKey);
       if (entry && Date.now() - entry.lastUsed < this.sessionTtlMs) {
         const prefixSig = prefixSignature(messages, entry.consumedCount);
@@ -426,7 +527,8 @@ export class DirectEngine {
     const { accountCooldownMs, rateLimitBackoffMs, maxCooldownWaitMs } = this.config.runtime;
 
     try {
-      const maxAttempts = Math.max(1, this.pool.size) + 1;
+      const maxAccountSwitches = Math.max(0, Number(this.config.runtime.maxAccountSwitches ?? 1));
+      const maxAttempts = Math.max(1, 1 + maxAccountSwitches);
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         if (signal?.aborted) throw new UpstreamError('客户端已断开', { status: 499, code: 'client_closed' });
 
@@ -466,7 +568,22 @@ export class DirectEngine {
           continue;
         }
 
+        // 冷启动按账号懒执行（只跑一次），让服务端有“网页打开过”的痕迹
+        if (this.config.deepseek.coldStart !== false) {
+          this.#coldStart(account).catch((err) => this.log.warn('冷启动序列失败（忽略）:', err.message));
+        }
+        // 拟人节奏闸：最小间隔 + 抖动 + 突发窗口 + 每日上限 + 活跃时段
+        await this.#waitGate(account, prompt, signal);
+        this.#trackUsage(prompt);
+
         try {
+          await this.#reportHumanTelemetry({
+            account,
+            prompt,
+            sessionId: reuse?.sessionId || '',
+            thinking,
+            search,
+          });
           const result = await this.#run({
             reuseSessionId: reuse?.sessionId || null,
             reuseParentId: reuse?.parentMessageId || null,
@@ -502,6 +619,34 @@ export class DirectEngine {
           // 但如果这一轮已经把部分正文/思考流给客户端了，就不能换号重放（会重复），只能抛。
           const partialOutput = Boolean(err.partialOutput);
           let retryAfterMs;
+          const riskKind = err?.signal?.kind || err?.kind || null;
+          if (riskKind === 'ip_restricted') {
+            // 出口 IP 被限：同出口所有账号一起停用，换号只会让风控看到连续换号
+            const cooldown = err?.signal?.cooldownMs || 30 * 60_000;
+            for (const other of this.pool.accounts) {
+              this.pool.markUnavailable(other, cooldown, err.message || '出口 IP 受限', {
+                kind: 'ip_restricted',
+              });
+            }
+            throw err;
+          }
+          if (riskKind === 'banned') {
+            retryAfterMs = err?.signal?.cooldownMs || 30 * 24 * 60 * 60_000;
+            this.pool.markUnavailable(account, retryAfterMs, err.message || '账号被封禁', {
+              authFailed: true,
+              kind: 'banned',
+            });
+            if (this.pool.size <= 1 || attempt >= maxAttempts) throw err;
+            continue;
+          }
+          if (riskKind === 'challenge' || riskKind === 'muted') {
+            retryAfterMs = err?.signal?.cooldownMs || 15 * 60_000;
+            this.pool.markUnavailable(account, retryAfterMs, err.message || '风控拦截', {
+              kind: riskKind,
+            });
+            if (this.pool.size <= 1 || attempt >= maxAttempts) throw err;
+            continue;
+          }
           if (err instanceof RateLimitError) {
             retryAfterMs = Math.max(rateLimitBackoffMs, accountCooldownMs);
             this.pool.markLimited(account, retryAfterMs);
@@ -557,6 +702,173 @@ export class DirectEngine {
     }
   }
 
+  /* ------------------------------------------------------------------ *
+   * 行为遥测（/api/v0/telemetry）：补上网页端在发送前产生的“真人输入”事件
+   * ------------------------------------------------------------------ */
+
+  /** 取账号 uid（telemetry extra.uid）；失败返回空串，不阻塞主流程 */
+  async #resolveUid(account) {
+    if (account.uid) return account.uid;
+    try {
+      const res = await this.#fetch(account, `${this.baseUrl}/api/v0/users/current`, {
+        headers: this.#headers(account),
+      });
+      const body = await readJsonSafely(res);
+      const id = body?.data?.biz_data?.user?.id;
+      if (id !== undefined && id !== null) account.uid = String(id);
+    } catch {
+      /* 取不到就发空 uid */
+    }
+    return account.uid || '';
+  }
+
+  /** 取账号 ds_did（对应 localStorage.__ds_remote_feature_did），按 token 持久化 */
+  #resolveDsDid(account) {
+    if (this.config.deepseek.telemetryDsDid) return this.config.deepseek.telemetryDsDid;
+    if (!account.dsDid) {
+      account.dsDid = loadOrCreateDsDid(fs, path, this.config.dataDir, account.token);
+    }
+    return account.dsDid;
+  }
+
+  /**
+   * 在发 completion 之前上报一次“真人输入”事件：
+   *   composeSummary + send_button_click（粘贴时加 input_text_paste，可选 pointer 轨迹）
+   * 失败只记 debug 日志，不影响对话本身。
+   */
+  async #reportHumanTelemetry({ account, prompt, sessionId, thinking, search }) {
+    if (this.config.deepseek.telemetry === false) return;
+    try {
+      const uid = await this.#resolveUid(account);
+      const dsDid = this.#resolveDsDid(account);
+      const profileName = this.config.deepseek.deviceProfile || 'chrome-win';
+      const profile = DEVICE_PROFILES[profileName] || DEVICE_PROFILES['chrome-win'];
+      const enrich = trackerEnrich({
+        userAgent: profile.ua,
+        appVersion: this.config.deepseek.clientVersion || '2.8.0',
+      });
+      const events = buildHumanEvents(prompt, {
+        sessionId: sessionId || '',
+        modelType: 'default',
+        thinking,
+        search,
+        includePointer: this.config.deepseek.telemetryPointer === true,
+        enrich,
+      });
+      const res = await postTelemetry({
+        baseUrl: this.baseUrl,
+        token: account.token,
+        uid,
+        dsDid,
+        events,
+        headers: this.#headers(account),
+        fetchImpl: await this.#fetchImplFor(account),
+        timeoutMs: 4000,
+      });
+      if (res.ok) {
+        this.log.debug?.(`行为遥测已上报 ${events.length} 条（accepted=${res.accepted ?? '?'}）`);
+      } else {
+        this.log.warn?.(`行为遥测被拒：HTTP ${res.status} code=${res.code ?? '?'} ${res.msg || ''}`);
+      }
+    } catch (err) {
+      this.log.debug?.('行为遥测上报失败（忽略）:', err?.message || err);
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 拟人节奏闸 / 用量统计
+   * ------------------------------------------------------------------ */
+
+  #parseActiveHours(range) {
+    const m = /^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/.exec(String(range || '').trim());
+    if (!m) return null;
+    return {
+      start: Number(m[1]) * 60 + Number(m[2]),
+      end: Number(m[3]) * 60 + Number(m[4]),
+    };
+  }
+
+  async #waitGate(account, prompt, signal) {
+    const r = this.config.runtime;
+    const now = new Date();
+
+    // 活跃时段
+    const hours = this.#parseActiveHours(r.activeHours);
+    if (hours) {
+      const mins = now.getHours() * 60 + now.getMinutes();
+      const inside =
+        hours.start <= hours.end
+          ? mins >= hours.start && mins < hours.end
+          : mins >= hours.start || mins < hours.end;
+      if (!inside) {
+        const diff = (hours.start - mins + 1440) % 1440;
+        const wait = Math.max(1000, diff * 60_000 - now.getSeconds() * 1000);
+        if (wait > 60_000) {
+          throw new RateLimitError(`不在活跃时段（${r.activeHours}），约 ${Math.ceil(wait / 60000)} 分钟后恢复`, {
+            retryAfterMs: wait,
+          });
+        }
+        await sleep(wait, signal);
+      }
+    }
+
+    // 每日上限
+    const dayKey = now.toISOString().slice(0, 10);
+    if (account.dayKey !== dayKey) {
+      account.dayKey = dayKey;
+      account.dailyCount = 0;
+    }
+    if (r.dailyMax > 0 && (account.dailyCount || 0) >= r.dailyMax) {
+      throw new RateLimitError(`账号 #${account.index + 1} 已达每日上限 ${r.dailyMax}`, {
+        retryAfterMs: 60 * 60_000,
+      });
+    }
+
+    // 突发窗口（任意 burstWindowMs 内最多 burstMax 次）
+    const windowMs = r.burstWindowMs || 60_000;
+    account.recent = (account.recent || []).filter((t) => Date.now() - t < windowMs);
+    if (r.burstMax > 0 && account.recent.length >= r.burstMax) {
+      const wait = account.recent[0] + windowMs - Date.now() + 50;
+      if (wait > 0) {
+        this.log.info?.(
+          `账号 #${account.index + 1} 触发突发窗口（${r.burstMax} 次/${Math.round(windowMs / 1000)}s），等待 ${Math.round(wait / 1000)}s`,
+        );
+        await sleep(wait, signal);
+      }
+    }
+
+    // 最小间隔 + 抖动
+    const jitter = r.requestJitterMs ? Math.random() * r.requestJitterMs : 0;
+    const minGap = Math.max(0, Number(r.minRequestIntervalMs || 0)) + jitter;
+    const wait = (account.lastSentAt || 0) + minGap - Date.now();
+    if (wait > 0) await sleep(wait, signal);
+
+    account.lastSentAt = Date.now();
+    account.recent = [...(account.recent || []), account.lastSentAt];
+    account.dailyCount = (account.dailyCount || 0) + 1;
+  }
+
+  #trackUsage(prompt) {
+    const r = this.config.runtime;
+    const len = String(prompt || '').length;
+    this.usageShape.requests += 1;
+    this.usageShape.maxPromptChars = Math.max(this.usageShape.maxPromptChars, len);
+    if (r.bigPromptChars > 0 && len > r.bigPromptChars) this.usageShape.bigRequests += 1;
+
+    const now = Date.now();
+    this.windowChars = (this.windowChars || []).filter((x) => now - x.t < 60 * 60_000);
+    this.windowChars.push({ t: now, len });
+    const total = this.windowChars.reduce((s, x) => s + x.len, 0);
+    this.usageShape.windowChars = total;
+    if (r.windowCharsLimit > 0 && total > r.windowCharsLimit) {
+      this.usageShape.throttles += 1;
+      throw new RateLimitError(
+        `1 小时内累计 prompt 字符数超过上限（${total} > ${r.windowCharsLimit}），请稍后再试`,
+        { retryAfterMs: 10 * 60_000 },
+      );
+    }
+  }
+
   async #run({ account, prompt, thinking, search, refFileIds = [], signal, onDelta, onThinking, startedAt, reuseSessionId = null, reuseParentId = null }) {
     const powStart = Date.now();
     // powHeader 必须是 let：40301 重试时要把它置空，逼下一轮重新 fetch+solve，
@@ -607,7 +919,7 @@ export class DirectEngine {
           // 重试消耗掉了之前预解的那个，顺手再预解一个给后续请求。
           this.#prefetchPow(account);
         }
-        const res = await fetch(`${this.baseUrl}${COMPLETION_PATH}`, {
+        const res = await this.#fetch(account, `${this.baseUrl}${COMPLETION_PATH}`, {
           method: 'POST',
           signal: controller.signal,
           headers: { ...this.#headers(account), 'x-ds-pow-response': header },
@@ -621,6 +933,7 @@ export class DirectEngine {
             search_enabled: Boolean(search),
             action: null,
             preempt: false,
+            shumei_device_id: account.shumeiDeviceId || this.config.deepseek.shumeiDeviceId || '',
           }),
         });
 
@@ -630,12 +943,16 @@ export class DirectEngine {
           const code = body?.code ?? body?.data?.biz_code;
           const message = body?.msg || body?.data?.biz_msg || `HTTP ${res.status}`;
 
-          if ((code === 40301 || /POW/i.test(message)) && !powRetried) {
+          if ((code === 40301 || code === 40300 || /POW/i.test(message)) && !powRetried) {
             // PoW 一次性 / 有过期时间：失败后必须换一个新的，不能复用旧 header。
             powRetried = true;
             powHeader = null;
             this.log.debug(`账号 #${account.index + 1} PoW 被拒（${message}），重新获取后重试一次`);
             continue;
+          }
+          const risk = riskFromCode(code, message);
+          if (risk) {
+            throw new RiskError({ kind: risk.kind, reason: message, cooldownMs: risk.cooldownMs });
           }
           if (res.status === 401 || res.status === 403 || isAuthInvalidMessage(message)) {
             throw new AuthExpiredError(message);
@@ -699,6 +1016,8 @@ export class DirectEngine {
             if (payload.finish_reason === 'rate_limit_reached' || /频繁|休息/.test(message)) {
               throw new RateLimitError(message);
             }
+            const risk = riskFromCode(null, message);
+            if (risk) throw new RiskError({ kind: risk.kind, reason: message, cooldownMs: risk.cooldownMs });
             throw new UpstreamError(message, { code: 'upstream_hint' });
           }
           applyPatch(state, payload);
@@ -901,8 +1220,11 @@ export class DirectEngine {
       profileName: this.config.deepseek.deviceProfile || 'chrome-win',
       locale: 'zh_CN',
       timezoneOffsetSec: -new Date().getTimezoneOffset() * 60,
+      clientVersion: this.config.deepseek.clientVersion || '2.8.0',
+      deviceModel: '',
+      cookie: (account.cookies || []).map((c) => `${c.name}=${c.value}`).join('; '),
     });
-    const res = await fetch(`${this.baseUrl}${UPLOAD_PATH}`, {
+    const res = await this.#fetch(account, `${this.baseUrl}${UPLOAD_PATH}`, {
       method: 'POST',
       headers: { ...uploadHeaders, 'x-ds-pow-response': powHeader },
       body: form,
@@ -930,6 +1252,7 @@ export class DirectEngine {
    * ------------------------------------------------------------------ */
 
   #headers(account) {
+    const cookie = (account.cookies || []).map((c) => `${c.name}=${c.value}`).join('; ');
     return buildBrowserHeaders({
       baseUrl: this.baseUrl,
       token: account.token,
@@ -937,7 +1260,50 @@ export class DirectEngine {
       profileName: this.config.deepseek.deviceProfile || 'chrome-win',
       locale: 'zh_CN',
       timezoneOffsetSec: -new Date().getTimezoneOffset() * 60,
+      clientVersion: this.config.deepseek.clientVersion || '2.8.0',
+      deviceModel: '',
+      cookie,
     });
+  }
+
+  /** 按账号下标粘性取代理 dispatcher（未配置代理 / 未安装 undici 时返回 undefined） */
+  async #proxyDispatcher(account) {
+    const list = this.config.deepseek.proxies || [];
+    if (!list.length) return undefined;
+    const raw = list[account.index % list.length];
+    if (!raw) return undefined;
+    if (this._proxyModule === undefined) {
+      try {
+        this._proxyModule = await import('undici');
+      } catch {
+        this._proxyModule = null;
+        this.log.warn?.('已配置 DEEPSEEK_PROXIES，但未安装 undici，直连请求暂不走代理（npm install undici）');
+      }
+    }
+    if (!this._proxyModule) return undefined;
+    let agent = this._proxyAgents.get(raw);
+    if (!agent) {
+      try {
+        agent = new this._proxyModule.ProxyAgent(raw);
+        this._proxyAgents.set(raw, agent);
+      } catch (err) {
+        this.log.warn?.(`代理无效：${raw}（${err.message}）`);
+        return undefined;
+      }
+    }
+    return agent;
+  }
+
+  /** 账号作用域的 fetch：自动带上该账号的代理 dispatcher */
+  async #fetch(account, url, init = {}) {
+    const dispatcher = await this.#proxyDispatcher(account);
+    return fetch(url, dispatcher ? { ...init, dispatcher } : init);
+  }
+
+  async #fetchImplFor(account) {
+    const dispatcher = await this.#proxyDispatcher(account);
+    if (!dispatcher) return fetch;
+    return (url, init = {}) => fetch(url, { ...init, dispatcher });
   }
 
   async #takeSession(account, signal) {
@@ -958,7 +1324,7 @@ export class DirectEngine {
   }
 
   async #createSession(account, signal) {
-    const res = await fetch(`${this.baseUrl}/api/v0/chat_session/create`, {
+    const res = await this.#fetch(account, `${this.baseUrl}/api/v0/chat_session/create`, {
       method: 'POST',
       headers: this.#headers(account),
       body: '{}',
@@ -978,7 +1344,7 @@ export class DirectEngine {
   }
 
   async #fetchChallenge(account, targetPath = COMPLETION_PATH) {
-    const res = await fetch(`${this.baseUrl}/api/v0/chat/create_pow_challenge`, {
+    const res = await this.#fetch(account, `${this.baseUrl}/api/v0/chat/create_pow_challenge`, {
       method: 'POST',
       headers: this.#headers(account),
       body: JSON.stringify({ target_path: targetPath }),

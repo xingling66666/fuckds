@@ -144,9 +144,12 @@ function tokenStoreFor(config) {
 }
 
 /** 写入镜像 auth.json（失败不影响主流程） */
-function mirrorAuthFile(config, list, savedAt) {
+function mirrorAuthFile(config, list, savedAt, meta = {}) {
   try {
     const payload = { token: list[0], tokens: list, savedAt };
+    for (const key of ['deviceId', 'shumeiDeviceId', 'dsDid', 'cookies']) {
+      if (meta[key]) payload[key] = meta[key];
+    }
     fs.mkdirSync(path.dirname(config.authFile), { recursive: true });
     fs.writeFileSync(config.authFile, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
   } catch {
@@ -166,7 +169,7 @@ export function saveTokens(config, tokens, meta = {}) {
   const savedAt = new Date().toISOString();
   const store = tokenStoreFor(config);
   if (store) store.replaceAll(list, meta);
-  mirrorAuthFile(config, list, savedAt);
+  mirrorAuthFile(config, list, savedAt, meta);
   return { token: list[0], tokens: list, savedAt };
 }
 
@@ -179,7 +182,7 @@ export function addTokens(config, tokens, meta = {}) {
     if (!store) continue;
     if (store.add(token, meta)) added.push(token);
   }
-  mirrorAuthFile(config, loadTokens(config), new Date().toISOString());
+  mirrorAuthFile(config, loadTokens(config), new Date().toISOString(), meta);
   return added;
 }
 
@@ -222,6 +225,9 @@ export function loadTokenRecords(config) {
   return store.list().map((row) => ({
     token: row.token,
     deviceId: row.deviceId,
+    shumeiDeviceId: row.shumeiDeviceId || null,
+    dsDid: row.dsDid || null,
+    cookies: row.cookies || null,
     source: row.source,
     createdAt: row.createdAt,
     pool: row.pool || 'main',

@@ -192,31 +192,48 @@ export class DeepSeekWeb {
     });
 
     const { chromium } = await loadPlaywright();
-    this.browser = await chromium.launch({
-      headless: this.config.browser.headless,
-      executablePath,
-      args,
-      env,
-      slowMo: this.config.browser.slowMo || undefined,
-    });
-
-    this.browser.on('disconnected', () => {
-      this.log.warn('Chromium 已断开');
-      this.browser = null;
-      this.context = null;
-    });
-
     const { viewport } = this.config.browser;
-    /** UA：配置里没写就按实际 Chromium 版本自动生成，保证和 sec-ch-ua 自洽 */
-    const userAgent = this.config.browser.userAgent || desktopUserAgent(this.browser.version());
-    this.context = await this.browser.newContext({
+    const userDataDir = this.config.browser.userDataDir || '';
+    const contextOptions = {
       viewport: viewport || { width: 1440, height: 900 },
-      userAgent,
       locale,
       // 请求头也钉死一次：服务端和前端都可能按 Accept-Language 决定返回哪种文案
       extraHTTPHeaders: { 'accept-language': `${locale},${locale.split('-')[0]};q=0.9` },
       timezoneId: process.env.TZ || 'Asia/Shanghai',
       deviceScaleFactor: 1,
+    };
+    let userAgent;
+    if (userDataDir) {
+      // 持久化 profile：保留 localStorage / 数美指纹 / cookie，登录环境更稳定
+      fs.mkdirSync(userDataDir, { recursive: true });
+      userAgent = this.config.browser.userAgent || desktopUserAgent('131');
+      this.context = await chromium.launchPersistentContext(userDataDir, {
+        headless: this.config.browser.headless,
+        executablePath,
+        args,
+        env,
+        slowMo: this.config.browser.slowMo || undefined,
+        ...contextOptions,
+        userAgent,
+      });
+      this.browser = this.context.browser();
+    } else {
+      this.browser = await chromium.launch({
+        headless: this.config.browser.headless,
+        executablePath,
+        args,
+        env,
+        slowMo: this.config.browser.slowMo || undefined,
+      });
+      /** UA：配置里没写就按实际 Chromium 版本自动生成，保证和 sec-ch-ua 自洽 */
+      userAgent = this.config.browser.userAgent || desktopUserAgent(this.browser.version());
+      this.context = await this.browser.newContext({ ...contextOptions, userAgent });
+    }
+
+    this.browser?.on('disconnected', () => {
+      this.log.warn('Chromium 已断开');
+      this.browser = null;
+      this.context = null;
     });
     this.log.debug('浏览器上下文已创建', { locale, userAgent, viewport });
 

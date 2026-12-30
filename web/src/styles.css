@@ -873,3 +873,77 @@ a {
 .disclaimer-btn:not(:disabled):hover {
   filter: brightness(1.06);
 }
+
+/* ---------------- 新增：设置分组 / 徽标 / 诊断 ---------------- */
+
+.field-changed .field-label {
+  color: rgb(var(--mdui-color-primary));
+}
+
+.badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 18px;
+  font-weight: 500;
+  vertical-align: middle;
+}
+
+.badge-changed {
+  background: rgb(var(--mdui-color-primary-container));
+  color: rgb(var(--mdui-color-on-primary-container));
+}
+
+.badge-warn {
+  background: rgb(var(--mdui-color-secondary-container));
+  color: rgb(var(--mdui-color-on-secondary-container));
+}
+
+.stat-value.tone-warn {
+  color: rgb(var(--mdui-color-secondary));
+}
+
+.stat-value.tone-neutral {
+  color: rgb(var(--mdui-color-on-surface));
+}
+
+table.data td .stack {
+  gap: 2px;
+}
+
+table.data td .row {
+  gap: 4px;
+}
+
+.sidebar .mdui-list-item {
+  border-radius: 12px;
+}
+
+.sidebar .mdui-list-item[active] {
+  background: rgb(var(--mdui-color-secondary-container));
+  color: rgb(var(--mdui-color-on-secondary-container));
+}
+
+.page-head h1 {
+  letter-spacing: -0.2px;
+}
+
+mdui-card.card {
+  transition: box-shadow 0.18s ease, transform 0.18s ease;
+}
+
+mdui-card.card:hover {
+  box-shadow: 0 6px 24px rgb(0 0 0 / 8%);
+}
+
+@media (max-width: 860px) {
+  .sidebar {
+    display: none;
+  }
+
+  .main {
+    padding: 16px;
+  }
+}

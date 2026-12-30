@@ -149,6 +149,10 @@ const ENV_APPLIERS = {
     const value = str(raw).toLowerCase();
     if (value) config.runtime.promptStyle = value === 'legacy' ? 'legacy' : 'stealth';
   },
+  TOOL_MARKER_STYLE: (config, raw) => {
+    const value = str(raw).toLowerCase();
+    if (value) config.runtime.toolMarkerStyle = value === 'legacy' ? 'legacy' : 'invisible';
+  },
   CONCURRENCY: (config, raw) => {
     const value = intValue(raw, 1);
     if (value !== null) config.runtime.concurrency = value;
@@ -216,6 +220,18 @@ const ENV_APPLIERS = {
     const value = boolValue(raw);
     if (value !== null) config.deepseek.coldStartDeclareDevice = value;
   },
+  DEEPSEEK_TELEMETRY: (config, raw) => {
+    const value = boolValue(raw);
+    if (value !== null) config.deepseek.telemetry = value;
+  },
+  DEEPSEEK_TELEMETRY_POINTER: (config, raw) => {
+    const value = boolValue(raw);
+    if (value !== null) config.deepseek.telemetryPointer = value;
+  },
+  DEEPSEEK_TELEMETRY_DS_DID: (config, raw) => {
+    const value = str(raw);
+    if (value) config.deepseek.telemetryDsDid = value;
+  },
   DEEPSEEK_COLDSTART_REFRESH_MS: (config, raw) => {
     const value = intValue(raw, 0);
     if (value !== null) config.deepseek.coldStartRefreshMs = value;
@@ -243,6 +259,52 @@ const ENV_APPLIERS = {
   MAX_ACCOUNT_SWITCHES: (config, raw) => {
     const value = intValue(raw, 0);
     if (value !== null) config.runtime.maxAccountSwitches = value;
+  },
+  DEEPSEEK_STICKY_CHAT: (config, raw) => {
+    const value = boolValue(raw);
+    if (value !== null) config.runtime.stickyChat = value;
+  },
+  DEEPSEEK_MIN_INTERVAL_MS: (config, raw) => {
+    const value = intValue(raw, 0);
+    if (value !== null) config.runtime.minRequestIntervalMs = value;
+  },
+  DEEPSEEK_JITTER_MS: (config, raw) => {
+    const value = intValue(raw, 0);
+    if (value !== null) config.runtime.requestJitterMs = value;
+  },
+  DEEPSEEK_BURST_MAX: (config, raw) => {
+    const value = intValue(raw, 0);
+    if (value !== null) config.runtime.burstMax = value;
+  },
+  DEEPSEEK_BURST_WINDOW_MS: (config, raw) => {
+    const value = intValue(raw, 0);
+    if (value !== null) config.runtime.burstWindowMs = value;
+  },
+  DEEPSEEK_DAILY_MAX: (config, raw) => {
+    const value = intValue(raw, 0);
+    if (value !== null) config.runtime.dailyMax = value;
+  },
+  DEEPSEEK_ACTIVE_HOURS: (config, raw) => {
+    if (raw !== undefined && raw !== null) config.runtime.activeHours = String(raw).trim();
+  },
+  DEEPSEEK_DEVICE_PROFILE: (config, raw) => {
+    const value = str(raw);
+    if (value) config.deepseek.deviceProfile = value;
+  },
+  DEEPSEEK_HUMAN_TIMING: (config, raw) => {
+    const value = boolValue(raw);
+    if (value !== null) config.deepseek.humanTiming = value;
+  },
+  DEEPSEEK_COLD_START: (config, raw) => {
+    const value = boolValue(raw);
+    if (value !== null) config.deepseek.coldStart = value;
+  },
+  DEEPSEEK_THINKING: (config, raw) => {
+    const value = str(raw).toLowerCase();
+    if (value) config.deepseek.thinking = value;
+  },
+  BROWSER_USER_DATA_DIR: (config, raw) => {
+    if (raw !== undefined && raw !== null) config.browser.userDataDir = String(raw).trim();
   },
   HOST: (config, raw) => {
     const value = str(raw);
@@ -341,6 +403,12 @@ function createBaseConfig(values, { dataDir, authFile }) {
             : ''),
         DEFAULT_VIEWPORT,
       ),
+      /**
+       * 持久化浏览器 profile 目录（可选，默认空 = 每次新建临时 context）。
+       * 填了以后登录产生的 localStorage / 数美指纹 / cookie 会保留下来；
+       * 注意：多个账号共用同一个 profile 会共享设备指纹，建议一账号一目录。
+       */
+      userDataDir: str(values.BROWSER_USER_DATA_DIR, ''),
     },
     /**
      * 直连引擎（转发通道）的配置。
@@ -446,6 +514,15 @@ function createBaseConfig(values, { dataDir, authFile }) {
       humanTiming: bool(values.DEEPSEEK_HUMAN_TIMING, true),
       /** 冷启动时先 GET 首页收 cookie（浏览器永远带 cookie，直连不带就是最廉价的区分器） */
       cookiesWarmup: bool(values.DEEPSEEK_COOKIES_WARMUP, true),
+      /**
+       * 行为遥测直报：发 completion 之前向 /api/v0/telemetry 上报 composeSummary /
+       * send_button_click / input_text_paste 等“真人输入”事件（加密方式与网页端一致）。
+       */
+      telemetry: bool(values.DEEPSEEK_TELEMETRY, true),
+      /** 是否附带 interaction_pointer_move 轨迹（线上由远端 interaction_sample_rate 控制，默认 0） */
+      telemetryPointer: bool(values.DEEPSEEK_TELEMETRY_POINTER, false),
+      /** 可选覆盖 ds_did；留空则按账号生成并持久化（对应 localStorage.__ds_remote_feature_did） */
+      telemetryDsDid: str(values.DEEPSEEK_TELEMETRY_DS_DID, ''),
       modelAliases: {
         'deepseek-flash': { thinking: false },
         'deepseek-v3': { thinking: false },
@@ -508,12 +585,18 @@ function createBaseConfig(values, { dataDir, authFile }) {
        * 线上复盘：prompt 里出现「工具调用/tool_calls/function」更容易被风控盯上。
        */
       promptStyle: str(values.PROMPT_STYLE, 'stealth').toLowerCase() === 'legacy' ? 'legacy' : 'stealth',
+      /**
+       * 工具调用标记风格：
+       *   invisible（默认）：首尾用零宽 Unicode 分隔符包住，提示词里不出现 tool/tool_use 字样
+       *   legacy           ：旧的 ?tool_use{...}
+       */
+      toolMarkerStyle: str(values.TOOL_MARKER_STYLE, 'invisible').toLowerCase() === 'legacy' ? 'legacy' : 'invisible',
       // 浏览器模式：抓页面自己发出的 /api/v0/chat/completion 原始流，用模型原始输出
       // （含 DO 工具调用 token）作为权威文本，DOM 只负责流式展示。关掉退回纯 DOM 提取。
       // DOM 提前判定结束时，最多再等原始流收尾多久（毫秒），用来补齐被截断的尾部 token
       /** 拟人节奏闸：两次请求最小间隔（毫秒）+ 抖动 */
-      minRequestIntervalMs: int(values.DEEPSEEK_MIN_INTERVAL_MS, 0),
-      requestJitterMs: int(values.DEEPSEEK_JITTER_MS, 0),
+      minRequestIntervalMs: int(values.DEEPSEEK_MIN_INTERVAL_MS, 3000),
+      requestJitterMs: int(values.DEEPSEEK_JITTER_MS, 1500),
       /** 突发：任意 burstWindowMs 内最多 burstMax 次（默认 60s / 6 次，实测 31s 6 次就被吊销） */
       burstMax: int(values.DEEPSEEK_BURST_MAX, 8),
       burstWindowMs: int(values.DEEPSEEK_BURST_WINDOW_MS, 60_000),
@@ -521,6 +604,8 @@ function createBaseConfig(values, { dataDir, authFile }) {
       activeHours: str(values.DEEPSEEK_ACTIVE_HOURS, ''),
       /** 每日上限（0 = 不限） */
       dailyMax: int(values.DEEPSEEK_DAILY_MAX, 300),
+      /** 粘性会话续聊（同一会话只发增量，避免 1:1 新建会话的机器人指纹） */
+      stickyChat: bool(values.DEEPSEEK_STICKY_CHAT, true),
     },
   };
 }

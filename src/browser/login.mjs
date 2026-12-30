@@ -123,9 +123,28 @@ function parseTokenValue(raw) {
 
 export async function readToken(page) {
   const storage = await readStorage(page);
+  // 数美设备号（登录体里的 device_id，也是 completion 体的 shumei_device_id）
+  const shumeiDeviceId = await page
+    .evaluate(() => {
+      try {
+        return window.SMSdk?.getDeviceId?.() || null;
+      } catch {
+        return null;
+      }
+    })
+    .catch(() => null);
+  // 浏览器 cookie（直连请求也带上，网页端永远带 cookie）
+  const cookies = await page
+    .context()
+    .cookies()
+    .catch(() => []);
   return {
     token: parseTokenValue(storage[TOKEN_KEY]),
     deviceId: storage[DID_KEY] || null,
+    // 行为遥测 extra.ds_did 的来源（localStorage.__ds_remote_feature_did）
+    dsDid: storage['__ds_remote_feature_did'] || null,
+    shumeiDeviceId: shumeiDeviceId || null,
+    cookies,
     storage,
   };
 }
@@ -167,9 +186,9 @@ export async function loginWithBrowser(page, opts) {
 
   let st = await pageState(page);
   if (st.signedIn && st.hasTextarea) {
-    const { token, storage, deviceId } = await readToken(page);
+    const { token, storage, deviceId, dsDid, shumeiDeviceId, cookies } = await readToken(page);
     log('已有登录态，直接复用');
-    return { ok: true, reason: 'already_signed_in', token, deviceId, storage };
+    return { ok: true, reason: 'already_signed_in', token, deviceId, dsDid, shumeiDeviceId, cookies, storage };
   }
 
   // 进登录表单
@@ -213,8 +232,8 @@ export async function loginWithBrowser(page, opts) {
     const body = await page.evaluate(() => document.body.innerText || '').catch(() => '');
     const needsDevice = /device_id|请稍后|稍后再试/.test(body);
     log(`第 ${submitAttempts} 次提交未通过${needsDevice ? '（设备号未就绪）' : ''}`);
-    if (submitAttempts >= 3) throw new Error('密码提交 3 次仍未通过（检查账号密码 / 设备指纹）');
-    await page.waitForTimeout(rand(3000, 5000));
+    if (submitAttempts >= 2) throw new Error('密码提交 2 次仍未通过（检查账号密码 / 设备指纹）');
+    await page.waitForTimeout(rand(5000, 8000));
   }
 
   // 登录页的人机验证（有的地区在密码提交前就弹）
@@ -281,10 +300,10 @@ export async function loginWithBrowser(page, opts) {
     await page.waitForTimeout(1500);
   }
 
-  const { token, deviceId, storage } = await readToken(page);
+  const { token, deviceId, dsDid, shumeiDeviceId, cookies, storage } = await readToken(page);
   if (!token) throw new Error('登录流程结束但没有拿到 userToken（可能仍停在验证页）');
   log(`登录成功，token 长度 ${token.length}，设备 ${deviceId || '(未知)'}`);
-  return { ok: true, token, deviceId, storage, url: page.url() };
+  return { ok: true, token, deviceId, dsDid, shumeiDeviceId, cookies, storage, url: page.url() };
 }
 
 /**
@@ -293,14 +312,16 @@ export async function loginWithBrowser(page, opts) {
  * 「真人档案」（整包 localStorage 落盘 + 启动时注入）这条链路已经砍掉，
  * 所以这里不再往 data/profiles/ 写任何东西——写了也没有消费方。
  */
-export function persistLogin({ config, token, deviceId }) {
+export function persistLogin({ config, token, deviceId, dsDid, shumeiDeviceId, cookies }) {
   const { dataDir } = config;
   fs.mkdirSync(dataDir, { recursive: true });
 
   const authFile = path.join(dataDir, 'auth.json');
-  fs.writeFileSync(authFile, JSON.stringify({ token, deviceId, savedAt: new Date().toISOString() }, null, 2), {
-    mode: 0o600,
-  });
+  const payload = { token, deviceId, savedAt: new Date().toISOString() };
+  if (dsDid) payload.dsDid = dsDid;
+  if (shumeiDeviceId) payload.shumeiDeviceId = shumeiDeviceId;
+  if (cookies?.length) payload.cookies = cookies;
+  fs.writeFileSync(authFile, JSON.stringify(payload, null, 2), { mode: 0o600 });
 
   return { authFile };
 }

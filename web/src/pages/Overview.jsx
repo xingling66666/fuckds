@@ -102,7 +102,13 @@ export default function Overview({ navigate }) {
   const accounts = data.accounts ?? data.runtime ?? [];
   const available = accounts.filter((account) => account.available).length;
   const authFailed = accounts.filter((account) => account.authFailed).length;
-  const engineLabel = '浏览器（Chromium）';
+  const engineLabel =
+    data.engine === 'direct'
+      ? '直连（逆向接口）'
+      : data.engine === 'hybrid'
+        ? 'Hybrid（浏览器登录 + 直连转发）'
+        : data.engine || '直连';
+  const cfg = data.config || {};
 
   return (
     <div className="page">
@@ -155,6 +161,20 @@ export default function Overview({ navigate }) {
           icon="speed"
           value={`${data.busy} / ${data.queued}`}
           hint={`并发上限 ${data.config.concurrency} · 队列 ${data.config.queueLimit}`}
+        />
+        <Stat
+          label="行为遥测"
+          icon="sensors"
+          tone={cfg.telemetry ? 'ok' : 'warn'}
+          value={cfg.telemetry ? '已开启' : '已关闭'}
+          hint={cfg.telemetry ? '发送前上报真人输入事件' : '直连请求没有输入行为证据'}
+        />
+        <Stat
+          label="节奏 / 出口"
+          icon="traffic"
+          tone={cfg.proxies ? 'ok' : 'warn'}
+          value={`${cfg.minRequestIntervalMs ?? 0}ms · ${cfg.proxies || 0} 出口`}
+          hint={`突发 ${cfg.burstMax ?? '—'} 次 / ${Math.round((cfg.burstWindowMs ?? 60000) / 1000)}s · 日上限 ${cfg.dailyMax ?? '—'}`}
         />
       </div>
 
@@ -257,6 +277,38 @@ export default function Overview({ navigate }) {
             <dd className="mono">{data.files.dataDir}</dd>
             <dt>API Key</dt>
             <dd>{data.config.apiKeySet ? '已设置（接口需要鉴权）' : '未设置（仅本机可用建议）'}</dd>
+          </dl>
+        </Card>
+
+        <Card
+          title="反封状态"
+          actions={
+            <Btn variant="text" endIcon="arrow_forward" onClick={() => navigate('diagnostics')}>
+              详细诊断
+            </Btn>
+          }
+        >
+          <dl className="kv">
+            <dt>行为遥测</dt>
+            <dd>{cfg.telemetry ? '开启' : '关闭'}{cfg.telemetryPointer ? '（含指针轨迹）' : ''}</dd>
+            <dt>会话续聊</dt>
+            <dd>{cfg.stickyChat ? `开启 · 每会话 ${cfg.sessionReuse} 轮` : '关闭'}</dd>
+            <dt>最小间隔 / 抖动</dt>
+            <dd>
+              {formatMs(cfg.minRequestIntervalMs || 0)} + {formatMs(cfg.requestJitterMs || 0)}
+            </dd>
+            <dt>突发 / 每日</dt>
+            <dd>
+              {cfg.burstMax ?? '—'} 次 / {Math.round((cfg.burstWindowMs ?? 60000) / 1000)}s · 日上限 {cfg.dailyMax ?? '—'}
+            </dd>
+            <dt>出口代理</dt>
+            <dd>{cfg.proxies ? `${cfg.proxies} 个` : '本机 IP（高危）'}</dd>
+            <dt>冷启动声明设备</dt>
+            <dd>{cfg.coldStartDeclareDevice ? '开启（危险）' : '关闭'}</dd>
+            <dt>设备画像</dt>
+            <dd>{cfg.deviceProfile}</dd>
+            <dt>客户端版本</dt>
+            <dd className="mono">{cfg.clientVersion}</dd>
           </dl>
         </Card>
       </div>

@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { ApiError } from '../errors.mjs';
 import { escapeHtml, readJsonBody, requireApiKey, sendHtml, sendJson } from '../http.mjs';
 import {
+  addTokens,
   loadTokenRecords,
   loadTokens,
   maskToken,
@@ -67,6 +68,34 @@ const ENV_SCHEMA = [
   { key: 'HOST', label: '监听地址', type: 'text', help: '改完重启才生效，建议保持 127.0.0.1' },
   { key: 'PORT', label: '监听端口', type: 'number', min: 1, max: 65535, help: '改完重启才生效' },
   { key: 'API_KEY', label: 'API Key', type: 'password', help: '设置后 API 和后台接口都会要求鉴权，留空表示不鉴权（即时生效）' },
+
+  // ---- 反封 / 行为遥测 / 节奏 ----
+  { key: 'DEEPSEEK_THINKING', label: '深度思考', type: 'select', options: ['always', 'never', 'auto'], help: '原生深度思考开关（即时生效）', group: '反封与遥测' },
+  { key: 'DEEPSEEK_DEVICE_PROFILE', label: '设备画像', type: 'select', options: ['chrome-win', 'chrome-android'], help: '同一账号固定一种，别来回切', group: '反封与遥测' },
+  { key: 'DEEPSEEK_CLIENT_VERSION', label: '客户端版本', type: 'text', help: 'x-client-version，跟随网页端版本', group: '反封与遥测' },
+  { key: 'DEEPSEEK_SHUMEI_ID', label: '数美设备号', type: 'text', help: '可选兜底；登录时会自动抓取并入库', group: '反封与遥测' },
+  { key: 'DEEPSEEK_TELEMETRY', label: '行为遥测直报', type: 'boolean', help: '发 completion 前向 /api/v0/telemetry 上报真人输入事件', group: '反封与遥测' },
+  { key: 'DEEPSEEK_TELEMETRY_POINTER', label: '上报指针轨迹', type: 'boolean', help: '线上由远端采样控制（默认 0），谨慎开启', group: '反封与遥测' },
+  { key: 'DEEPSEEK_TELEMETRY_DS_DID', label: '覆盖 ds_did', type: 'text', help: '留空则按账号自动生成/使用登录抓到的值', group: '反封与遥测' },
+  { key: 'DEEPSEEK_COLD_START', label: '冷启动序列', type: 'boolean', help: '拉配置 / 配置回执，让账号有“网页打开过”的痕迹', group: '反封与遥测' },
+  { key: 'DEEPSEEK_COLDSTART_DECLARE_DEVICE', label: '冷启动声明设备', type: 'boolean', help: '危险：设备与 token 不匹配可能直接吊销 token，默认关闭', group: '反封与遥测' },
+  { key: 'DEEPSEEK_COOKIES_WARMUP', label: '冷启动收 cookie', type: 'boolean', help: '先 GET 首页收 cookie', group: '反封与遥测' },
+  { key: 'DEEPSEEK_HUMAN_TIMING', label: '拟人时序', type: 'boolean', help: 'PoW 补时 + 发送前输入停顿', group: '反封与遥测' },
+  { key: 'DEEPSEEK_SESSION_REUSE', label: '会话续聊轮数', type: 'number', min: 0, max: 100, help: '同一会话最多连续发 N 轮；0 = 每轮新会话（不推荐）', group: '反封与遥测' },
+  { key: 'DEEPSEEK_STICKY_CHAT', label: '粘性会话', type: 'boolean', help: '同一段对话续聊只发增量，避免 1:1 新建会话指纹', group: '反封与遥测' },
+  { key: 'DEEPSEEK_CONVERSATION_TTL_MS', label: '会话空闲有效期（毫秒）', type: 'number', min: 1000, help: '超过就重开新会话', group: '反封与遥测' },
+  { key: 'DEEPSEEK_PROXIES', label: '出口代理列表', type: 'text', help: '逗号/分号分隔；按账号下标粘性绑定，一号一出口', group: '反封与遥测' },
+  { key: 'DEEPSEEK_MIN_INTERVAL_MS', label: '最小发送间隔（毫秒）', type: 'number', min: 0, help: '两次请求之间的最小间隔', group: '节奏控制' },
+  { key: 'DEEPSEEK_JITTER_MS', label: '间隔抖动（毫秒）', type: 'number', min: 0, help: '在最小间隔上再加 0~N 毫秒随机', group: '节奏控制' },
+  { key: 'DEEPSEEK_BURST_MAX', label: '突发上限', type: 'number', min: 0, help: '任意窗口内最多发送次数（0 = 不限）', group: '节奏控制' },
+  { key: 'DEEPSEEK_BURST_WINDOW_MS', label: '突发窗口（毫秒）', type: 'number', min: 1000, help: '默认 60 秒', group: '节奏控制' },
+  { key: 'DEEPSEEK_DAILY_MAX', label: '每日上限', type: 'number', min: 0, help: '单账号每日最多请求数（0 = 不限）', group: '节奏控制' },
+  { key: 'DEEPSEEK_ACTIVE_HOURS', label: '活跃时段', type: 'text', help: '如 09:00-23:30；留空 = 全天', group: '节奏控制' },
+  { key: 'MAX_ACCOUNT_SWITCHES', label: '单请求最大换号数', type: 'number', min: 0, help: '避免一次请求把全池账号撞一遍', group: '节奏控制' },
+  { key: 'BIG_PROMPT_CHARS', label: '大 prompt 告警阈值', type: 'number', min: 0, help: '超过就计入 bigRequests', group: '节奏控制' },
+  { key: 'WINDOW_CHARS_LIMIT', label: '1 小时累计字符上限', type: 'number', min: 0, help: '超过就强制长休（0 = 不限）', group: '节奏控制' },
+  { key: 'BROWSER_USER_DATA_DIR', label: '浏览器 profile 目录', type: 'text', help: '可选；填了会保留 localStorage/数美指纹/cookie，注意一号一目录', group: '反封与遥测' },
+  { key: 'TOOL_MARKER_STYLE', label: '工具调用标记风格', type: 'select', options: ['invisible', 'legacy'], help: 'invisible=零宽 Unicode 分隔符（默认，空气调用）；legacy=?tool_use{...}', group: '反封与遥测' },
 ];
 
 /** 真正必须重启才能生效的键：监听 socket / 引擎实例 / 浏览器信号量 / 启动预热都是构造时决定的 */
@@ -184,12 +213,30 @@ export function createAdminHandler({ config, logger, web }) {
             },
           });
           persistLogin({ config, ...out });
+          // 同步写入 SQLite 号池（含设备 id / 数美设备号 / ds_did / cookies）
+          try {
+            addTokens(config, [out.token], {
+              source: 'login',
+              deviceId: out.deviceId || null,
+              shumeiDeviceId: out.shumeiDeviceId || null,
+              dsDid: out.dsDid || null,
+              cookies: out.cookies || null,
+            });
+          } catch (err) {
+            logger.warn(`[login] 写入号池失败: ${err.message}`);
+          }
           // 自动登录只产出一个新 token：要**追加**进号池（addTokens），
           // 不能 reloadTokens —— 那是"整池替换"，会把池里其它还活着的号一起丢掉。
           if (typeof web.addTokens === 'function') web.addTokens([out.token]);
           else if (typeof web.reloadTokens === 'function') web.reloadTokens([out.token]);
           autoLogin.state = 'ok';
-          autoLogin.result = { token: `${out.token.slice(0, 8)}…`, deviceId: out.deviceId || null };
+          autoLogin.result = {
+            token: `${out.token.slice(0, 8)}…`,
+            deviceId: out.deviceId || null,
+            shumeiDeviceId: out.shumeiDeviceId || null,
+            dsDid: out.dsDid || null,
+            cookieCount: out.cookies?.length || 0,
+          };
         } catch (err) {
           autoLogin.state = 'error';
           autoLogin.error = err.message;
@@ -312,11 +359,22 @@ export function createAdminHandler({ config, logger, web }) {
       })),
       config: {
         sessionReuse: config.deepseek.sessionReuse,
+        stickyChat: config.runtime.stickyChat,
         sessionTtlMs: config.deepseek.conversationTtlMs,
         maxPromptChars: config.runtime.maxPromptChars,
         bigPromptChars: config.runtime.bigPromptChars,
         windowCharsLimit: config.runtime.windowCharsLimit,
         coldStartDeclareDevice: config.deepseek.coldStartDeclareDevice,
+        telemetry: config.deepseek.telemetry,
+        telemetryPointer: config.deepseek.telemetryPointer,
+        proxies: config.deepseek.proxies?.length || 0,
+        minRequestIntervalMs: config.runtime.minRequestIntervalMs,
+        requestJitterMs: config.runtime.requestJitterMs,
+        burstMax: config.runtime.burstMax,
+        burstWindowMs: config.runtime.burstWindowMs,
+        dailyMax: config.runtime.dailyMax,
+        activeHours: config.runtime.activeHours,
+        maxAccountSwitches: config.runtime.maxAccountSwitches,
       },
     };
   }
@@ -389,6 +447,18 @@ export function createAdminHandler({ config, logger, web }) {
         bigPromptChars: config.runtime.bigPromptChars,
         windowCharsLimit: config.runtime.windowCharsLimit,
         maxAccountSwitches: config.runtime.maxAccountSwitches,
+        telemetry: config.deepseek.telemetry,
+        telemetryPointer: config.deepseek.telemetryPointer,
+        proxies: config.deepseek.proxies?.length || 0,
+        stickyChat: config.runtime.stickyChat,
+        minRequestIntervalMs: config.runtime.minRequestIntervalMs,
+        requestJitterMs: config.runtime.requestJitterMs,
+        burstMax: config.runtime.burstMax,
+        burstWindowMs: config.runtime.burstWindowMs,
+        dailyMax: config.runtime.dailyMax,
+        activeHours: config.runtime.activeHours,
+        promptStyle: config.runtime.promptStyle,
+        toolMarkerStyle: config.runtime.toolMarkerStyle,
       },
       files: {
         authFile,
@@ -510,6 +580,16 @@ export function createAdminHandler({ config, logger, web }) {
             index: index + 1,
             token: maskToken(row.token),
             deviceId: row.deviceId,
+            shumeiDeviceId: row.shumeiDeviceId || null,
+            dsDid: row.dsDid || null,
+            cookieCount: (() => {
+              try {
+                const list = JSON.parse(row.cookies || '[]');
+                return Array.isArray(list) ? list.length : 0;
+              } catch {
+                return 0;
+              }
+            })(),
             source: row.source,
             pool: poolMap.get(row.token) || 'main',
             status: row.status || 'ok',
@@ -662,6 +742,32 @@ export function createAdminHandler({ config, logger, web }) {
       HOST: config.server.host,
       PORT: String(config.server.port),
       API_KEY: config.server.apiKey ? MASKED_API_KEY : '',
+      DEEPSEEK_THINKING: config.deepseek.thinking,
+      DEEPSEEK_DEVICE_PROFILE: config.deepseek.deviceProfile,
+      DEEPSEEK_CLIENT_VERSION: config.deepseek.clientVersion,
+      DEEPSEEK_SHUMEI_ID: config.deepseek.shumeiDeviceId || '',
+      DEEPSEEK_TELEMETRY: String(config.deepseek.telemetry),
+      DEEPSEEK_TELEMETRY_POINTER: String(config.deepseek.telemetryPointer),
+      DEEPSEEK_TELEMETRY_DS_DID: config.deepseek.telemetryDsDid || '',
+      DEEPSEEK_COLD_START: String(config.deepseek.coldStart),
+      DEEPSEEK_COLDSTART_DECLARE_DEVICE: String(config.deepseek.coldStartDeclareDevice),
+      DEEPSEEK_COOKIES_WARMUP: String(config.deepseek.cookiesWarmup),
+      DEEPSEEK_HUMAN_TIMING: String(config.deepseek.humanTiming),
+      DEEPSEEK_SESSION_REUSE: String(config.deepseek.sessionReuse),
+      DEEPSEEK_STICKY_CHAT: String(config.runtime.stickyChat),
+      DEEPSEEK_CONVERSATION_TTL_MS: String(config.deepseek.conversationTtlMs),
+      DEEPSEEK_PROXIES: (config.deepseek.proxies || []).join(','),
+      DEEPSEEK_MIN_INTERVAL_MS: String(config.runtime.minRequestIntervalMs),
+      DEEPSEEK_JITTER_MS: String(config.runtime.requestJitterMs),
+      DEEPSEEK_BURST_MAX: String(config.runtime.burstMax),
+      DEEPSEEK_BURST_WINDOW_MS: String(config.runtime.burstWindowMs),
+      DEEPSEEK_DAILY_MAX: String(config.runtime.dailyMax),
+      DEEPSEEK_ACTIVE_HOURS: config.runtime.activeHours || '',
+      MAX_ACCOUNT_SWITCHES: String(config.runtime.maxAccountSwitches),
+      BIG_PROMPT_CHARS: String(config.runtime.bigPromptChars),
+      WINDOW_CHARS_LIMIT: String(config.runtime.windowCharsLimit),
+      BROWSER_USER_DATA_DIR: config.browser.userDataDir || '',
+      TOOL_MARKER_STYLE: config.runtime.toolMarkerStyle || 'invisible',
     };
     return mapping[key];
   }
@@ -795,4 +901,3 @@ npm --prefix web run build</pre>
 <p>构建产物输出到 <code>web/dist</code>，本页面会自动出现。开发时可另开一个终端跑 <code>npm --prefix web run dev</code>。</p>
 </html>`;
 }
-

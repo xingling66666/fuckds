@@ -11,23 +11,31 @@ import path from 'node:path';
  * 每个账号有独立的：门禁（冷却）、PoW 预解、会话预建、设备 ID。
  */
 export class AccountPool {
-  constructor({ tokens, dataDir, logger, onAuthFailure = null }) {
+  constructor({ tokens, dataDir, logger, onAuthFailure = null, metaByToken = {} }) {
     this.log = logger;
     /** 账号被判「登录态失效」时回调（上层用来写库打标，避免下次再试） */
     this.onAuthFailure = onAuthFailure;
     this.dataDir = dataDir;
-    this.accounts = tokens.map((token, index) => ({
-      index,
-      token,
-      deviceId: loadDeviceId(dataDir, token),
-      powNext: null,
-      sessionPool: [],
-      cooldownUntil: 0,
-      limitedCount: 0,
-      errorCount: 0,
-      lastError: null,
-      /** 登录态失效：换 token / 重启进程之前这个号不会再被选中 */
-      authFailed: false,
+    this.accounts = tokens.map((token, index) => {
+      const meta = metaByToken[token] || {};
+      return {
+        index,
+        token,
+        deviceId: loadDeviceId(dataDir, token, meta.deviceId),
+        /** 数美设备号（登录体 device_id / completion 体 shumei_device_id） */
+        shumeiDeviceId: meta.shumeiDeviceId || null,
+        /** 行为遥测 extra.ds_did（localStorage.__ds_remote_feature_did） */
+        dsDid: meta.dsDid || null,
+        /** 浏览器登录时拿到的 cookie，直连请求也带上 */
+        cookies: parseCookies(meta.cookies),
+        powNext: null,
+        sessionPool: [],
+        cooldownUntil: 0,
+        limitedCount: 0,
+        errorCount: 0,
+        lastError: null,
+        /** 登录态失效：换 token / 重启进程之前这个号不会再被选中 */
+        authFailed: false,
       /**
        * 最近一次失败的类型：'auth' | 'rate_limit' | 'upstream' | null。
        *
@@ -37,9 +45,10 @@ export class AccountPool {
        * 客户端会按 Retry-After 徒劳等待。
        */
       lastFailureKind: null,
-      lastUsedAt: 0,
-      requests: 0,
-    }));
+        lastUsedAt: 0,
+        requests: 0,
+      };
+    });
     this.cursor = 0;
     if (this.accounts.length > 1) this.log.info(`账号池已加载 ${this.accounts.length} 个 token`);
   }
@@ -147,8 +156,15 @@ export class AccountPool {
       errors: a.errorCount,
       lastError: a.lastError,
       authFailed: a.authFailed,
+      lastFailureKind: a.lastFailureKind,
       powReady: Boolean(a.powNext),
       sessionsReady: a.sessionPool.length,
+      deviceId: a.deviceId,
+      shumeiDeviceId: a.shumeiDeviceId ? maskSecret(a.shumeiDeviceId) : null,
+      dsDid: a.dsDid || null,
+      cookieCount: (a.cookies || []).length,
+      dailyCount: a.dailyCount || 0,
+      lastUsedAt: a.lastUsedAt || 0,
     }));
   }
 
@@ -166,9 +182,37 @@ export function maskToken(token) {
   return `${token.slice(0, 4)}…${token.slice(-4)}`;
 }
 
-function loadDeviceId(dataDir, token) {
+function maskSecret(value) {
+  const text = String(value || '');
+  if (!text) return '';
+  if (text.length <= 10) return `${text.slice(0, 2)}***`;
+  return `${text.slice(0, 6)}…${text.slice(-4)}`;
+}
+
+function parseCookies(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw.filter((c) => c && c.name);
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed.filter((c) => c && c.name);
+  } catch {
+    /* 不是 JSON */
+  }
+  return [];
+}
+
+function loadDeviceId(dataDir, token, preferred = null) {
   const id = crypto.createHash('sha256').update(token).digest('hex').slice(0, 10);
   const file = path.join(dataDir, `device-${id}.json`);
+  if (typeof preferred === 'string' && preferred.length > 8) {
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(file, `${JSON.stringify({ deviceId: preferred }, null, 2)}\n`, { mode: 0o600 });
+    } catch {
+      /* 写不了也先用着 */
+    }
+    return preferred;
+  }
   try {
     const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (typeof saved.deviceId === 'string' && saved.deviceId.length > 8) return saved.deviceId;

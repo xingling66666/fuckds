@@ -26,6 +26,8 @@ export default function Accounts() {
   const [loginPassword, setLoginPassword] = useState('');
   const [loginStatus, setLoginStatus] = useState(null);
   const [loginStarting, setLoginStarting] = useState(false);
+  const [doctor, setDoctor] = useState(null);
+  const [doctorLoading, setDoctorLoading] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -80,6 +82,20 @@ export default function Accounts() {
   const cancelLogin = async () => {
     await adminApi('/login/cancel', { method: 'POST', body: {} }).catch(() => {});
     setLoginStatus((s) => ({ ...(s || {}), state: 'cancelled' }));
+  };
+
+  const runDoctor = async () => {
+    setDoctorLoading(true);
+    setDoctor(null);
+    try {
+      const result = await adminApi('/doctor', { method: 'POST', body: {} });
+      setDoctor(result);
+      toast(result.ok ? '体检通过' : '有账号未通过体检');
+    } catch (err) {
+      toast(`体检失败：${err.message}`);
+    } finally {
+      setDoctorLoading(false);
+    }
   };
 
   const remove = async (index) => {
@@ -162,6 +178,9 @@ export default function Accounts() {
           </p>
         </div>
         <div className="page-actions">
+          <Btn variant="tonal" icon="health_and_safety" loading={doctorLoading} onClick={runDoctor}>
+            体检
+          </Btn>
           <Btn variant="tonal" icon="refresh" onClick={load}>
             刷新
           </Btn>
@@ -181,6 +200,28 @@ export default function Accounts() {
           }
         >
           账号已变更，重启服务后生效。
+        </Banner>
+      ) : null}
+
+      {doctor ? (
+        <Banner tone={doctor.ok ? 'ok' : 'warn'} icon={doctor.ok ? 'check_circle' : 'warning_amber'}>
+          <div>
+            体检结果：{doctor.ok ? '全部正常' : '存在异常'}
+            {doctor.results?.length
+              ? `（${doctor.results.filter((r) => r.alive).length}/${doctor.results.length} 正常）`
+              : ''}
+            {doctor.results?.some((r) => !r.alive) ? (
+              <div style={{ marginTop: 6 }}>
+                {doctor.results
+                  .filter((r) => !r.alive)
+                  .map((r, i) => (
+                    <div key={i} className="mono">
+                      {r.token} · {r.code ?? '?'} · {r.msg || '失效'}
+                    </div>
+                  ))}
+              </div>
+            ) : null}
+          </div>
         </Banner>
       ) : null}
 
@@ -228,6 +269,9 @@ export default function Accounts() {
               <div>
                 状态：<b>{loginStatus.state}</b>
                 {loginStatus.result?.deviceId ? `　设备：${loginStatus.result.deviceId}` : ''}
+                {loginStatus.result?.shumeiDeviceId ? `　数美：${loginStatus.result.shumeiDeviceId}` : ''}
+                {loginStatus.result?.dsDid ? `　ds_did：${loginStatus.result.dsDid}` : ''}
+                {loginStatus.result?.cookieCount ? `　cookie：${loginStatus.result.cookieCount} 条` : ''}
               </div>
               {loginStatus.error ? <div style={{ marginTop: 6 }}>错误：{loginStatus.error}</div> : null}
               {loginStatus.state === 'ok' && loginStatus.result?.token ? (
@@ -256,6 +300,7 @@ export default function Accounts() {
                 <tr>
                   <th>#</th>
                   <th>Token</th>
+                  <th>设备 / 遥测</th>
                   <th>池</th>
                   <th>状态</th>
                   <th>操作</th>
@@ -266,6 +311,18 @@ export default function Accounts() {
                   <tr key={item.index}>
                     <td className="numeric">{item.index}</td>
                     <td className="mono">{item.token}</td>
+                    <td>
+                      <div className="stack" style={{ gap: 4 }}>
+                        <span className="mono" title={item.deviceId || ''}>
+                          {item.deviceId ? `${item.deviceId.slice(0, 8)}…` : '无设备 id'}
+                        </span>
+                        <div className="row" style={{ gap: 4 }}>
+                          {item.shumeiDeviceId ? <Chip tone="ok">数美</Chip> : <Chip tone="warn">缺数美</Chip>}
+                          {item.dsDid ? <Chip tone="ok">ds_did</Chip> : <Chip tone="warn">缺 ds_did</Chip>}
+                          <Chip tone={item.cookieCount ? 'ok' : 'warn'}>cookie {item.cookieCount ?? 0}</Chip>
+                        </div>
+                      </div>
+                    </td>
                     <td>
                       <Chip tone={item.pool === 'solver' ? 'warn' : 'ok'}>
                         {item.pool === 'solver' ? '解题池' : '主池'}
@@ -319,6 +376,7 @@ export default function Accounts() {
                 <tr>
                   <th>#</th>
                   <th>Token</th>
+                  <th>设备 / 遥测</th>
                   <th>状态</th>
                   <th>请求数</th>
                   <th>限流次数</th>
@@ -333,6 +391,18 @@ export default function Accounts() {
                   <tr key={account.index}>
                     <td className="numeric">{account.index}</td>
                     <td className="mono">{account.token}</td>
+                    <td>
+                      <div className="stack" style={{ gap: 4 }}>
+                        <span className="mono" title={account.deviceId || ''}>
+                          {account.deviceId ? `${account.deviceId.slice(0, 8)}…` : '无设备 id'}
+                        </span>
+                        <div className="row" style={{ gap: 4 }}>
+                          {account.shumeiDeviceId ? <Chip tone="ok">数美</Chip> : <Chip tone="warn">缺数美</Chip>}
+                          {account.dsDid ? <Chip tone="ok">ds_did</Chip> : <Chip tone="warn">缺 ds_did</Chip>}
+                          <Chip tone={account.cookieCount ? 'ok' : 'warn'}>cookie {account.cookieCount ?? 0}</Chip>
+                        </div>
+                      </div>
+                    </td>
                     <td>
                       {account.authFailed ? (
                         <Chip tone="error">登录态失效</Chip>

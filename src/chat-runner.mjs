@@ -68,6 +68,7 @@ export function createChatRunner({ config, log, web }) {
         systemExtra,
         sectionsOnly: true,
         promptStyle,
+        toolMarkerStyle,
       });
       // buildPrompt 现在返回 { prompt, stats, ... }，续聊只需要字符串
       return typeof built === 'string' ? built : built?.prompt || '';
@@ -78,6 +79,7 @@ export function createChatRunner({ config, log, web }) {
       maxAttachmentChars,
       overflowToAttachment,
       promptStyle = 'stealth',
+      toolMarkerStyle = 'invisible',
     } = config.runtime;
 
     /**
@@ -98,7 +100,14 @@ export function createChatRunner({ config, log, web }) {
 
     const prepare = (systemExtra = '') => {
       activeSystemExtra = systemExtra;
-      const built = buildPrompt({ messages: request.messages, tools: request.tools, toolChoice: request.toolChoice, systemExtra, promptStyle });
+      const built = buildPrompt({
+        messages: request.messages,
+        tools: request.tools,
+        toolChoice: request.toolChoice,
+        systemExtra,
+        promptStyle,
+        toolMarkerStyle,
+      });
       if (promptAsAttachment) return { built, prompt: built.prompt, attachment: null };
       if (!overflowToAttachment) return { built, prompt: built.prompt, attachment: null };
       if (built.prompt.length <= maxPromptChars) return { built, prompt: built.prompt, attachment: null };

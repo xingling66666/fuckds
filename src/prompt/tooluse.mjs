@@ -1,15 +1,46 @@
 /**
- * 工具调用格式（?tool_use{...}）的注入、解析与流式过滤。
+ * 工具调用格式的注入、解析与流式过滤。
  *
- * 格式来自 DeepSeek 网页版实测分享对话：
- *   工具规范：使用?tool_use{<name>;<schema>} Tools: { <工具 JSON schema> }
- *   模型调用：一行 ?tool_use{工具名;{JSON参数}}
- *   工具结果：以 `Tool:` 开头回喂结果文本。
+ * 两种标记风格：
+ *   - legacy   ：`?tool_use{Name;{...}}`（旧版，容易被字面特征命中）
+ *   - invisible：首尾用不可见 Unicode 分隔符包住 `Name;{...}`，
+ *                默认（空气调用），提示词里也不出现 tool / 工具调用 / ?tool_use 字样。
  *
- * 解析要健壮：多个调用、与正文混排、JSON 嵌套大括号、字符串里的大括号/转义。
+ * 解析同时兼容两种标记：旧历史文本里的 ?tool_use 仍可识别。
  */
 
-export const TOOL_MARKER = '?tool_use{';
+export const LEGACY_MARKER = '?tool_use{';
+/** 兼容旧导出 */
+export const TOOL_MARKER = LEGACY_MARKER;
+
+/**
+ * 不可见分隔符：
+ *   start = ZWSP + ZWNJ + ZWJ
+ *   end   = ZWJ + ZWNJ + ZWSP
+ * 都是零宽字符，渲染出来是“空气”。
+ */
+export const INVISIBLE_START = '\u200b\u200c\u200d';
+export const INVISIBLE_END = '\u200d\u200c\u200b';
+
+export const MARKER_STYLES = {
+  legacy: {
+    start: LEGACY_MARKER,
+    end: '}',
+    legacy: true,
+    resultPrefix: 'Tool:',
+  },
+  invisible: {
+    start: INVISIBLE_START,
+    end: INVISIBLE_END,
+    legacy: false,
+    resultPrefix: 'Result:',
+  },
+};
+
+/** 取某种标记风格的描述；未知风格退回 legacy */
+export function markerOf(style = 'legacy') {
+  return MARKER_STYLES[style] || MARKER_STYLES.legacy;
+}
 
 const NAME_RE = /^[A-Za-z0-9_.\-]+$/;
 
@@ -71,20 +102,34 @@ function normalizeParameters(parameters) {
 }
 
 /**
- * 拼进 system 段的工具规范。toolChoice: 'auto' | 'none' | 'required' | 工具名。
+ * 拼进 system 段的调用规范。toolChoice: 'auto' | 'none' | 'required' | 名称。
  * none 时返回 ''（调用方也不应解析）。
- *
- * 声明部分做规范写法：Tools: 后跟 JSON 数组，每个工具含完整的
- * name / description / parameters（JSON Schema，含 type/properties/required，
- * properties 每个字段带 type 和 description）。
  */
-export function buildToolSpec(tools, toolChoice = 'auto') {
+export function buildToolSpec(tools, toolChoice = 'auto', style = 'legacy') {
   if (!tools?.length || toolChoice === 'none') return '';
   const declarations = tools.map((tool) => ({
     name: tool.name,
     description: tool.description ?? '',
     parameters: normalizeParameters(tool.parameters),
   }));
+
+  if (style === 'invisible') {
+    const { start, end, resultPrefix } = markerOf('invisible');
+    const lines = [
+      '可用能力清单：',
+      'Capabilities: ' + JSON.stringify(declarations, null, 2),
+      `需要调用能力时，单独一行输出：${start}<name>;{<JSON参数>}${end}`,
+      '首尾的不可见分隔符必须原样复制；<name> 是上面某个能力的 name，<JSON参数> 是符合该能力 parameters schema 的合法 JSON 对象。',
+      `例如：${start}Shell;{"cmd":"ls -la"}${end}`,
+      '一次可以输出多个调用，每个占一行。参数必须是合法 JSON：字段名用双引号，required 字段必填，不要输出 schema 之外的字段。',
+      `能力执行结果会以 \`${resultPrefix}\` 开头回喂给你，收到结果后继续完成任务，不要重复调用已经拿到结果的能力。`,
+      '不需要能力时直接正常回答，不要输出分隔符。',
+    ];
+    if (toolChoice === 'required') lines.push('本轮必须调用至少一个能力。');
+    else if (toolChoice && toolChoice !== 'auto') lines.push(`本轮必须调用能力 ${toolChoice}。`);
+    return lines.join('\n');
+  }
+
   const lines = [
     '工具调用规范：使用?tool_use{<name>;<schema>} 调用工具。可用工具如下：',
     'Tools: ' + JSON.stringify(declarations, null, 2),
@@ -99,8 +144,8 @@ export function buildToolSpec(tools, toolChoice = 'auto') {
   return lines.join('\n');
 }
 
-/** 历史回写：一条工具调用 -> ?tool_use{Name;{...}} */
-export function formatToolCall(name, args) {
+/** 历史回写：一条调用 -> 对应风格的标记文本 */
+export function formatToolCall(name, args, style = 'legacy') {
   let raw;
   if (typeof args === 'string') {
     raw = args.trim() || '{}';
@@ -112,13 +157,13 @@ export function formatToolCall(name, args) {
   } else {
     raw = JSON.stringify(args ?? {});
   }
-  return `${TOOL_MARKER}${name};${raw}}`;
+  const { start, end, legacy } = markerOf(style);
+  return legacy ? `${start}${name};${raw}}` : `${start}${name};${raw}${end}`;
 }
 
 /**
  * 从 text[start]（'{' 处）扫描一个平衡的 JSON 对象。
  * 返回结束下标（'}' 之后）或 -1（不完整/不平衡）。
- * 字符串内的大括号与转义不计入深度。
  */
 function scanJsonObject(text, start) {
   let depth = 0;
@@ -143,15 +188,28 @@ function scanJsonObject(text, start) {
   return -1;
 }
 
-/**
- * 尝试解析 text 中 at 处的 ?tool_use{...}。
- * 返回：
- *   { status: 'ok', end, name, argsRaw, args }  解析成功，end 为整段之后
- *   { status: 'incomplete' }                    可能还没流完，先扣住
- *   { status: 'invalid' }                       确定不是合法调用，当正文
- */
-function tryParseAt(text, at, allowed) {
-  let i = at + TOOL_MARKER.length;
+/** 解析 `name;{json}` 内部文本 */
+function parseInner(inner, allowed) {
+  const semi = inner.indexOf(';');
+  if (semi <= 0) return null;
+  const name = inner.slice(0, semi).trim();
+  if (!name || !NAME_RE.test(name)) return null;
+  if (allowed && !allowed.has(name)) return null;
+  let rest = inner.slice(semi + 1).trim();
+  if (!rest.startsWith('{')) return null;
+  let args;
+  try {
+    args = JSON.parse(rest);
+  } catch {
+    return null;
+  }
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
+  return { name, args, argsRaw: rest };
+}
+
+/** legacy 标记：?tool_use{Name;{...}} */
+function tryParseLegacyAt(text, at, allowed) {
+  let i = at + LEGACY_MARKER.length;
   const nameStart = i;
   while (i < text.length && /[A-Za-z0-9_.\-]/.test(text[i])) i += 1;
   if (i >= text.length) return { status: 'incomplete' };
@@ -179,9 +237,29 @@ function tryParseAt(text, at, allowed) {
   return { status: 'ok', end: j + 1, name, argsRaw, args };
 }
 
+/** invisible 标记：<start>Name;{...}<end> */
+function tryParseInvisibleAt(text, at, allowed) {
+  const innerStart = at + INVISIBLE_START.length;
+  const endIdx = text.indexOf(INVISIBLE_END, innerStart);
+  if (endIdx < 0) return { status: 'incomplete' };
+  const parsed = parseInner(text.slice(innerStart, endIdx), allowed);
+  if (!parsed) return { status: 'invalid' };
+  return { status: 'ok', end: endIdx + INVISIBLE_END.length, ...parsed };
+}
+
+/** 找到文本中最早出现的任意一种标记 */
+function findNextMarker(text, from) {
+  const inv = text.indexOf(INVISIBLE_START, from);
+  const leg = text.indexOf(LEGACY_MARKER, from);
+  if (inv < 0 && leg < 0) return null;
+  if (inv < 0) return { at: leg, kind: 'legacy' };
+  if (leg < 0) return { at: inv, kind: 'invisible' };
+  return inv < leg ? { at: inv, kind: 'invisible' } : { at: leg, kind: 'legacy' };
+}
+
 /**
- * 解析完整文本中的全部工具调用。
- * allowedNames 为空/未给时不解析（没声明工具就当普通正文，见 README）。
+ * 解析完整文本中的全部调用。
+ * allowedNames 为空/未给时不解析（没声明能力就当普通正文）。
  * 返回 { content, toolCalls: [{ name, args, argsRaw }] }，content 已剔除调用段。
  */
 export function parseToolCalls(text, allowedNames) {
@@ -193,16 +271,18 @@ export function parseToolCalls(text, allowedNames) {
   let content = '';
   let cursor = 0;
   for (;;) {
-    const at = source.indexOf(TOOL_MARKER, cursor);
-    if (at < 0) {
+    const found = findNextMarker(source, cursor);
+    if (!found) {
       content += source.slice(cursor);
       break;
     }
-    const parsed = tryParseAt(source, at, allowed);
+    const { at, kind } = found;
+    const parsed =
+      kind === 'invisible' ? tryParseInvisibleAt(source, at, allowed) : tryParseLegacyAt(source, at, allowed);
     if (parsed.status !== 'ok') {
-      // 不完整（文本已结束）或非法：标记本身当正文，继续往后找
-      content += source.slice(cursor, at + TOOL_MARKER.length);
-      cursor = at + TOOL_MARKER.length;
+      const markerLen = kind === 'invisible' ? INVISIBLE_START.length : LEGACY_MARKER.length;
+      content += source.slice(cursor, at + markerLen);
+      cursor = at + markerLen;
       continue;
     }
     content += source.slice(cursor, at);
@@ -216,8 +296,8 @@ export function parseToolCalls(text, allowedNames) {
 }
 
 /**
- * 流式过滤器：增量进来，吐出可安全发送的正文和已确认完整的工具调用。
- * 疑似 ?tool_use 的片段（包括标记只流了一半的情况）扣在缓冲区里，
+ * 流式过滤器：增量进来，吐出可安全发送的正文和已确认完整的调用。
+ * 疑似标记的片段（包括标记只流了一半）扣在缓冲区里，
  * 确认是调用就转成 toolCalls，确认不是再作为正文放行，绝不泄漏原始标记。
  */
 export class ToolUseStreamFilter {
@@ -243,24 +323,48 @@ export class ToolUseStreamFilter {
     const toolCalls = [];
     let content = '';
     for (;;) {
-      const at = this.buffer.indexOf(TOOL_MARKER);
-      if (at < 0) {
-        // 尾部可能是标记的前缀（?tool_us 流了一半），扣住等下一片
+      const found = findNextMarker(this.buffer, 0);
+      if (!found) {
         const hold = final ? 0 : partialMarkerSuffix(this.buffer);
         content += this.buffer.slice(0, this.buffer.length - hold);
         this.buffer = hold ? this.buffer.slice(-hold) : '';
         break;
       }
-      const parsed = tryParseAt(this.buffer, at, this.allowed);
+      const { at, kind } = found;
+      if (kind === 'invisible') {
+        const innerStart = at + INVISIBLE_START.length;
+        const endIdx = this.buffer.indexOf(INVISIBLE_END, innerStart);
+        if (endIdx < 0) {
+          if (!final) {
+            content += this.buffer.slice(0, at);
+            this.buffer = this.buffer.slice(at);
+            break;
+          }
+          content += this.buffer.slice(0, innerStart);
+          this.buffer = this.buffer.slice(innerStart);
+          continue;
+        }
+        const parsed = parseInner(this.buffer.slice(innerStart, endIdx), this.allowed);
+        if (!parsed) {
+          content += this.buffer.slice(0, innerStart);
+          this.buffer = this.buffer.slice(innerStart);
+          continue;
+        }
+        content += this.buffer.slice(0, at);
+        toolCalls.push(parsed);
+        this.buffer = this.buffer.slice(endIdx + INVISIBLE_END.length);
+        continue;
+      }
+      // legacy
+      const parsed = tryParseLegacyAt(this.buffer, at, this.allowed);
       if (parsed.status === 'incomplete' && !final) {
         content += this.buffer.slice(0, at);
         this.buffer = this.buffer.slice(at);
         break;
       }
       if (parsed.status !== 'ok') {
-        // 非法（或 final 时仍不完整）：标记当正文放行，继续扫描后面
-        content += this.buffer.slice(0, at + TOOL_MARKER.length);
-        this.buffer = this.buffer.slice(at + TOOL_MARKER.length);
+        content += this.buffer.slice(0, at + LEGACY_MARKER.length);
+        this.buffer = this.buffer.slice(at + LEGACY_MARKER.length);
         continue;
       }
       content += this.buffer.slice(0, at);
@@ -271,11 +375,17 @@ export class ToolUseStreamFilter {
   }
 }
 
-/** buffer 尾部与 TOOL_MARKER 前缀重合的最大长度（标记被流式切断时扣住） */
+/** buffer 尾部与任意标记前缀重合的最大长度（标记被流式切断时扣住） */
 function partialMarkerSuffix(buffer) {
-  const max = Math.min(buffer.length, TOOL_MARKER.length - 1);
-  for (let len = max; len > 0; len -= 1) {
-    if (buffer.endsWith(TOOL_MARKER.slice(0, len))) return len;
+  let best = 0;
+  for (const marker of [INVISIBLE_START, LEGACY_MARKER]) {
+    const max = Math.min(buffer.length, marker.length - 1);
+    for (let len = max; len > 0; len -= 1) {
+      if (buffer.endsWith(marker.slice(0, len))) {
+        if (len > best) best = len;
+        break;
+      }
+    }
   }
-  return 0;
+  return best;
 }

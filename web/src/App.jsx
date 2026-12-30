@@ -8,6 +8,7 @@ import Accounts from './pages/Accounts.jsx';
 import Playground from './pages/Playground.jsx';
 import Logs from './pages/Logs.jsx';
 import Settings from './pages/Settings.jsx';
+import Diagnostics from './pages/Diagnostics.jsx';
 import Docs from './pages/Docs.jsx';
 import Disclaimer, { disclaimerAcknowledged } from './Disclaimer.jsx';
 
@@ -16,6 +17,7 @@ const PAGES = [
   { id: 'accounts', label: '账号', icon: 'key', hint: '管理 DeepSeek 登录态（号池）' },
   { id: 'playground', label: '测试', icon: 'chat', hint: '直接发请求，逐字看输出' },
   { id: 'logs', label: '日志', icon: 'receipt_long', hint: '实时查看服务日志' },
+  { id: 'diagnostics', label: '诊断', icon: 'health_and_safety', hint: '风控画像、节奏闸与代理测试' },
   { id: 'settings', label: '设置', icon: 'tune', hint: '运行时配置与重启' },
   { id: 'docs', label: '文档', icon: 'menu_book', hint: '接口速查与调用示例' },
 ];
@@ -25,6 +27,7 @@ const COMPONENTS = {
   accounts: Accounts,
   playground: Playground,
   logs: Logs,
+  diagnostics: Diagnostics,
   settings: Settings,
   docs: Docs,
 };

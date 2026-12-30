@@ -3,7 +3,7 @@ import { contentToText } from '../util.mjs';
 import { PROMPT_HEADER, PROMPT_HEADER_STEALTH, SECTION, SECTION_STEALTH } from './special.mjs';
 import { escapeUnsafeMarkup } from './sanitize.mjs';
 import { redactSecrets } from './redact.mjs';
-import { buildToolSpec, formatToolCall } from './tooluse.mjs';
+import { buildToolSpec, formatToolCall, markerOf } from './tooluse.mjs';
 
 const VALID_ROLES = new Set(['system', 'developer', 'user', 'assistant', 'tool', 'function']);
 
@@ -23,10 +23,12 @@ export function buildPrompt({
   systemExtra = '',
   sectionsOnly = false,
   promptStyle = 'legacy',
+  toolMarkerStyle = 'legacy',
 }) {
   const stealth = promptStyle !== 'legacy';
   const SECTION_LABELS = stealth ? SECTION_STEALTH : SECTION;
   const HEADER = stealth ? PROMPT_HEADER_STEALTH : PROMPT_HEADER;
+  const { resultPrefix } = markerOf(toolMarkerStyle);
 
   if (!Array.isArray(messages) || messages.length === 0) {
     throw new ApiError(400, 'messages 不能为空', { code: 'invalid_messages' });
@@ -57,7 +59,7 @@ export function buildPrompt({
       for (const call of message.tool_calls ?? []) {
         const name = call?.function?.name ?? call?.name;
         if (!name) continue;
-        lines.push(formatToolCall(name, call?.function?.arguments ?? call?.input ?? call?.arguments ?? {}));
+        lines.push(formatToolCall(name, call?.function?.arguments ?? call?.input ?? call?.arguments ?? {}, toolMarkerStyle));
       }
       if (lines.length) sections.push({ role: 'assistant', lines });
       continue;
@@ -66,13 +68,13 @@ export function buildPrompt({
     if (role === 'tool' || role === 'function') {
       // 工具结果：`Tool:` 开头回喂（多个结果各自一段，不合并）
       const text = escapeUnsafeMarkup(contentToText(message.content, 'user')).trim();
-      sections.push({ role: 'user', lines: [`Tool: ${text}`] });
+      sections.push({ role: 'user', lines: [`${resultPrefix} ${text}`] });
       continue;
     }
 
     const text = escapeUnsafeMarkup(contentToText(message.content, 'user'));
     const lastUser = sections.at(-1);
-    if (lastUser?.role === 'user' && !lastUser.lines[0]?.startsWith('Tool:')) {
+    if (lastUser?.role === 'user' && !lastUser.lines[0]?.startsWith(resultPrefix)) {
       lastUser.lines.push('', text);
     } else {
       sections.push({ role: 'user', lines: [text] });
@@ -80,7 +82,7 @@ export function buildPrompt({
   }
 
   const extra = escapeUnsafeMarkup(typeof systemExtra === 'string' ? systemExtra.trim() : '');
-  const toolSpec = buildToolSpec(tools, toolChoice);
+  const toolSpec = buildToolSpec(tools, toolChoice, toolMarkerStyle);
   const parts = sectionsOnly ? [] : HEADER ? [HEADER, SECTION_LABELS.system] : [SECTION_LABELS.system];
   const systemBody = redactSecrets([...systemTexts, toolSpec, extra].filter(Boolean).join('\n\n')).text;
   if (!sectionsOnly && systemBody) parts.push(systemBody);

@@ -11,6 +11,8 @@ import {
   normalizeOpenAiTools,
   parseToolCalls,
   ToolUseStreamFilter,
+  INVISIBLE_START,
+  INVISIBLE_END,
 } from '../src/prompt/tooluse.mjs';
 import { makeConfig } from './helpers/config.mjs';
 
@@ -228,7 +230,8 @@ test('OpenAI 非流式：tools 注入 + tool_calls + finish_reason=tool_calls', 
     assert.equal(json.choices[0].message.tool_calls.length, 1);
     assert.equal(json.choices[0].message.tool_calls[0].function.name, 'Bash');
     assert.deepEqual(JSON.parse(json.choices[0].message.tool_calls[0].function.arguments), { command: 'ls -la' });
-    assert.ok(web.lastPrompt.includes('Tools: ['));
+    assert.ok(web.lastPrompt.includes('Capabilities: ['));
+    assert.ok(!web.lastPrompt.includes('?tool_use'));
   });
 });
 
@@ -292,8 +295,8 @@ test('Anthropic 非流式：tool_use 块 + stop_reason=tool_use，历史回写',
     const block = json.content.find((b) => b.type === 'tool_use');
     assert.equal(block.name, 'Bash');
     assert.deepEqual(block.input, { command: 'pwd' });
-    assert.ok(web.lastPrompt.includes('?tool_use{Bash;{"command":"ls"}}'));
-    assert.ok(web.lastPrompt.includes('Tool: a.txt'));
+    assert.ok(web.lastPrompt.includes(`${INVISIBLE_START}Bash;{"command":"ls"}${INVISIBLE_END}`));
+    assert.ok(web.lastPrompt.includes('Result: a.txt'));
   });
 });
 
@@ -313,4 +316,34 @@ test('Anthropic 流式：tool_use 块 + input_json_delta，不泄漏标记', asy
     assert.match(text, /input_json_delta/);
     assert.match(text, /"stop_reason":"tool_use"/);
   });
+});
+
+test('parseToolCalls：invisible 标记（空气调用）', () => {
+  const text = `好的${INVISIBLE_START}Bash;{"command":"ls"}${INVISIBLE_END}`;
+  const { content, toolCalls } = parseToolCalls(text, ['Bash']);
+  assert.equal(content, '好的');
+  assert.equal(toolCalls.length, 1);
+  assert.equal(toolCalls[0].name, 'Bash');
+  assert.deepEqual(toolCalls[0].args, { command: 'ls' });
+});
+
+test('ToolUseStreamFilter：invisible 标记逐字喂入不泄漏', () => {
+  const filter = new ToolUseStreamFilter(['Bash']);
+  const source = `先看${INVISIBLE_START}Bash;{"command":"pwd"}${INVISIBLE_END}完成`;
+  let content = '';
+  const calls = [];
+  for (const ch of source) {
+    const out = filter.push(ch);
+    content += out.content;
+    calls.push(...out.toolCalls);
+  }
+  const tail = filter.flush();
+  content += tail.content;
+  calls.push(...tail.toolCalls);
+  assert.ok(!content.includes(INVISIBLE_START));
+  assert.ok(!content.includes(INVISIBLE_END));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, 'Bash');
+  assert.deepEqual(calls[0].args, { command: 'pwd' });
+  assert.equal(content, '先看完成');
 });

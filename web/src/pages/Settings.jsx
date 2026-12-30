@@ -21,6 +21,7 @@ export default function Settings() {
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [restarting, setRestarting] = useState(false);
+  const [filter, setFilter] = useState('');
 
   const load = useCallback(async () => {
     try {
@@ -123,6 +124,27 @@ export default function Settings() {
     );
   }
 
+  const keyword = filter.trim().toLowerCase();
+  const filteredSchema = config.schema.filter((item) => {
+    if (!keyword) return true;
+    return (
+      item.key.toLowerCase().includes(keyword) ||
+      item.label.toLowerCase().includes(keyword) ||
+      String(item.help || '').toLowerCase().includes(keyword) ||
+      String(item.group || '基础设置').toLowerCase().includes(keyword)
+    );
+  });
+  const groups = [];
+  for (const item of filteredSchema) {
+    const name = item.group || '基础设置';
+    let group = groups.find((g) => g.name === name);
+    if (!group) {
+      group = { name, items: [] };
+      groups.push(group);
+    }
+    group.items.push(item);
+  }
+
   return (
     <div className="page">
       <div className="page-head">
@@ -155,19 +177,46 @@ export default function Settings() {
         </Banner>
       ) : null}
 
-      <Card title="配置项" subtitle={config.dbFile ?? config.envFile}>
-        <div className="form-grid">
-          {config.schema.map((item) => (
-            <div className="field" key={item.key}>
-              <span className="field-label">
-                {item.label} <span className="mono muted">{item.key}</span>
-              </span>
-              <SettingControl item={item} value={values[item.key] ?? ''} onChange={(value) => setValue(item.key, value)} />
-              {item.help ? <span className="field-help">{item.help}</span> : null}
-            </div>
-          ))}
-        </div>
+      <Card title="筛选配置" subtitle={config.dbFile ?? config.envFile}>
+        <TextField
+          placeholder="搜索配置项名称 / key / 说明 / 分组"
+          value={filter}
+          onChange={setFilter}
+          helper={`共 ${config.schema.length} 项，当前匹配 ${filteredSchema.length} 项`}
+        />
       </Card>
+
+      {groups.map((group) => (
+        <Card key={group.name} title={group.name} subtitle={`${group.items.length} 项`}>
+          <div className="form-grid">
+            {group.items.map((item) => {
+              const changed = changedKeys.includes(item.key);
+              const needRestart = config.restartKeys?.includes(item.key);
+              return (
+                <div className={`field ${changed ? 'field-changed' : ''}`} key={item.key}>
+                  <span className="field-label">
+                    {item.label} <span className="mono muted">{item.key}</span>
+                    {changed ? <span className="badge badge-changed">已修改</span> : null}
+                    {needRestart ? <span className="badge badge-warn">需重启</span> : null}
+                  </span>
+                  <SettingControl
+                    item={item}
+                    value={values[item.key] ?? ''}
+                    onChange={(value) => setValue(item.key, value)}
+                  />
+                  {item.help ? <span className="field-help">{item.help}</span> : null}
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      ))}
+
+      {!groups.length ? (
+        <Card>
+          <div className="empty muted">没有匹配「{filter}」的配置项</div>
+        </Card>
+      ) : null}
 
       <Card title="服务操作">
         <div className="row">
